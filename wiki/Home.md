@@ -15,7 +15,7 @@ The compiler binary is `hvc`. It is self-hosted in H (`.hln`) and builds on the 
 | [Provenance and Intents](Provenance-and-Intents.md) | `Origin` lattice, `pc_bits`, `res_bits`, `with_intent`, Broker-authoritative `DcaEdge.flags`, 32-slot staged CoW + read-your-own-writes, `HV_LEDGER_OUT`, and transitive FFI checks |
 | [HVBC and Policy Engine](HVBC-and-Policy-Engine.md) | `meta` blocks, loop-free bytecode, `@[nogc]` verifier rules, exact ABI layouts, cadence telemetry, and `CausalAuth` |
 | [Host-Worker Mode](Host-Worker-Mode.md) | Spawning isolated HV workers from plain-H multi-threaded or GPU hosts and building `--worker-entry` libraries |
-| [Using hllibs](Using-hllibs.md) | Importing `hllibs` packages (32 total) with `-I`, pure-H vs ambient I/O vs `extern "C"`, and `--allow-trusted-ffi` |
+| [Using hllibs](Using-hllibs.md) | Importing `hllibs` packages (45 total) with `-I`, pure-H vs ambient I/O vs `extern "C"`, and `--allow-trusted-ffi` |
 | [Benchmarks](Benchmarks.md) | Synthetic 20-benchmark `0.0.4` 14-language run (`0.996x` vs C, `89.6 ms` compile) and `0.0.1` dual-plane boot latency |
 
 ## Project Links
