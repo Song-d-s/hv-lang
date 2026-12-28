@@ -184,6 +184,19 @@ def parse_int_lit_i64(s: String) -> I64
         break
       end
     end
+  elsif i + 2 <= n and p[i] == 48 and (p[i + 1] == 111 or p[i + 1] == 79)
+    i += 2
+    while i < n
+      c = p[i]
+      if c == 95
+        i += 1
+      elsif c >= 48 and c <= 55
+        val = (val << 3) | (c - 48).to_u64
+        i += 1
+      else
+        break
+      end
+    end
   else
     while i < n
       c = p[i]
@@ -370,14 +383,16 @@ class GuestCompiler
       t = cur.peek()
       if t.lexeme == "or" or t.lexeme == "||"
         _ = cur.next_tok()
-        r2 = self.check_temp(tb, cur.line)
-        self.compile_and(cur, r2, r2 + 1)
-        # Logical OR: (dst != 0) | (r2 != 0)
-        z = self.check_temp(tb + 1, cur.line)
+        # Short-circuit OR: if dst != 0, yield 1 without evaluating RHS.
+        z = self.check_temp(tb, cur.line)
         self.emit_load_imm(z, 0)
         _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
-        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, r2, r2, z))
-        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_or, dst, dst, r2))
+        jnz_true = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jnz, dst, 0))
+        self.compile_and(cur, dst, tb)
+        self.emit_load_imm(z, 0)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
+        end_pc = @builder.current_pc()
+        @builder.patch(jnz_true, gvm.encode_rs16(gvm.HvgmOp.jnz, dst, (end_pc.to_i64 - jnz_true.to_i64).to_i32))
       else
         break
       end
@@ -390,13 +405,16 @@ class GuestCompiler
       t = cur.peek()
       if t.lexeme == "and" or t.lexeme == "&&"
         _ = cur.next_tok()
-        r2 = self.check_temp(tb, cur.line)
-        self.compile_bit_or(cur, r2, r2 + 1)
-        z = self.check_temp(tb + 1, cur.line)
+        # Short-circuit AND: if dst == 0, yield 0 without evaluating RHS.
+        z = self.check_temp(tb, cur.line)
         self.emit_load_imm(z, 0)
         _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
-        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, r2, r2, z))
-        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_and, dst, dst, r2))
+        jz_false = @builder.emit(gvm.encode_rs16(gvm.HvgmOp.jz, dst, 0))
+        self.compile_bit_or(cur, dst, tb)
+        self.emit_load_imm(z, 0)
+        _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.cmp_ne, dst, dst, z))
+        end_pc = @builder.current_pc()
+        @builder.patch(jz_false, gvm.encode_rs16(gvm.HvgmOp.jz, dst, (end_pc.to_i64 - jz_false.to_i64).to_i32))
       else
         break
       end
@@ -894,9 +912,18 @@ class GuestCompiler
             _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.div_s, lreg, lreg, 23))
           elsif st.compound_op == "%="
             _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mod_s, lreg, lreg, 23))
+          elsif st.compound_op == "|="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_or, lreg, lreg, 23))
+          elsif st.compound_op == "&="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_and, lreg, lreg, 23))
+          elsif st.compound_op == "^="
+            _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.bit_xor, lreg, lreg, 23))
           end
         else
           self.compile_expr_str(st.rhs_raw, lreg, 23, st.line)
+        end
+        if st.has_target_origin
+          _ = @builder.emit(gvm.encode_ri16(gvm.HvgmOp.taint_widen, lreg, st.target_origin.to_u8.to_u16))
         end
         if is_last and want_tail_r0
           _ = @builder.emit(gvm.encode_rrr(gvm.HvgmOp.mov, 0, lreg, 0))

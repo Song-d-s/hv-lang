@@ -306,7 +306,15 @@ end
 EOF
 "$HVC" build "$WORK/crash_macos.hlv" -o "$WORK/crash_bin"
 set +e
-"$WORK/crash_bin"
+python3 - "$WORK/crash_bin" <<'PY'
+import subprocess, sys
+try:
+    p = subprocess.run([sys.argv[1]], timeout=15)
+    sys.exit(p.returncode)
+except subprocess.TimeoutExpired:
+    sys.stderr.write("FAIL: crash_bin hung waiting for Target EOF\n")
+    sys.exit(124)
+PY
 RC_CRASH=$?
 set -e
 if [ "$RC_CRASH" -ne 42 ] || [ "$(cat "$WORK/scope/config.ini")" != "original=safe" ]; then

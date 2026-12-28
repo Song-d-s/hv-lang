@@ -421,3 +421,36 @@ def test_guest_compiler_hlv_to_hvgm_and_exec() -> Void
     t.assert_eq(iso2.read_mem_str(256, 5), "abcde", "guest memory contains returned bytes")
   end
 end
+
+def test_guest_compiler_bitwise_octal_shortcircuit_and_narrowing() -> Void
+  # L2 + guest compiler fixes: |=, &=, ^=, %=, octal 0o755, short-circuit and/or (no div0), typed-local taint_widen.
+  src = "def main() -> I64\n"
+  src = "#{src}  a = 0o10\n"
+  src = "#{src}  a |= 0x05\n"
+  src = "#{src}  a &= 0x0F\n"
+  src = "#{src}  a ^= 0x03\n"
+  src = "#{src}  a %= 10\n"
+  src = "#{src}  sc = 0\n"
+  src = "#{src}  if (0 != 0) and (10 / 0 == 1)\n"
+  src = "#{src}    sc = 99\n"
+  src = "#{src}  end\n"
+  src = "#{src}  if (1 == 1) or (10 / 0 == 1)\n"
+  src = "#{src}    sc += 1\n"
+  src = "#{src}  end\n"
+  src = "#{src}  x: I64~ai_output = 7\n"
+  src = "#{src}  o = get_origin(x)\n"
+  src = "#{src}  a * 100 + sc * 10 + o\n"
+  src = "#{src}end\n"
+  gres = gem.compile_guest_source(src, "main", 2, 4, 0)
+  t.assert_eq(gres.errors.len, 0, "guest bitwise/octal/shortcircuit/taint_widen compiles cleanly")
+  pol = sbx.default_policy()
+  iso = sbx.SandboxIsolate.new(8192)
+  match iso.load(gres.hvgm_bytes.as_slice, pol)
+  when .err(_)
+    t.assert(false, "guest load failed")
+  when .ok(_)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "guest halted without div-by-zero")
+    # 0o10=8; |=5 -> 13; &=15 -> 13; ^=3 -> 14; %=10 -> 4; sc=1; o=Origin.ai_output(3) => 413
+    t.assert_eq(iso.halt_value(), 413, "expected 4*100 + 1*10 + 3 = 413")
+  end
+end

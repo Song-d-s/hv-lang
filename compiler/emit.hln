@@ -47,6 +47,14 @@ def rewrite_hv_type_refs(s: String) -> String
   out
 end
 
+def emit_arg_rewritten(cs: par.FlowCallSite, idx: Usize) -> String
+  raw = cs.args_raw[idx]
+  if idx < cs.args.len and cs.args[idx].nested_calls.len > 0
+    return rewrite_nested_cap_calls(raw, cs.args[idx].nested_calls)
+  end
+  raw
+end
+
 def emit_cap_call_expr(cs: par.FlowCallSite) -> String
   orig_e = origin_hln_expr(cs.flow_origin)
   q = ""
@@ -54,43 +62,43 @@ def emit_cap_call_expr(cs: par.FlowCallSite) -> String
     q = "?"
   end
   if cs.callee == "Fs.read" and cs.args_raw.len >= 2
-    return "hv.fs_read_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_read_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.read_bytes" and cs.args_raw.len >= 2
-    return "hv.fs_read_bytes_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_read_bytes_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.stat" and cs.args_raw.len >= 2
-    return "hv.fs_stat_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_stat_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.list_dir" and cs.args_raw.len >= 2
-    return "hv.fs_list_dir_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_list_dir_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.write" and cs.args_raw.len >= 3
-    return "hv.fs_write_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_write_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.write_bytes" and cs.args_raw.len >= 3
-    return "hv.fs_write_bytes_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_write_bytes_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Fs.delete" and cs.args_raw.len >= 2
-    return "hv.fs_delete_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.fs_delete_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif (cs.callee == "Net.send" or cs.callee == "Net.dial") and cs.args_raw.len >= 3
-    return "hv.net_send_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.net_send_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Net.send_bytes" and cs.args_raw.len >= 3
-    return "hv.net_send_bytes_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.net_send_bytes_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Net.listen" and cs.args_raw.len >= 3
-    return "hv.net_listen_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.net_listen_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Net.listen_bytes" and cs.args_raw.len >= 3
-    return "hv.net_listen_bytes_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.net_listen_bytes_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Env.get" and cs.args_raw.len >= 2
-    return "hv.env_get_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.env_get_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Crypto.sign" and cs.args_raw.len >= 2
-    return "hv.crypto_sign_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.crypto_sign_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Crypto.public_key" and cs.args_raw.len >= 1
-    return "hv.crypto_pubkey_call_ex(#{cs.args_raw[0]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.crypto_pubkey_call_ex(#{emit_arg_rewritten(cs, 0)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Crypto.seal" and cs.args_raw.len >= 2
-    return "hv.crypto_seal_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.crypto_seal_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Crypto.unseal" and cs.args_raw.len >= 2
-    return "hv.crypto_unseal_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.crypto_unseal_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Process.spawn" and cs.args_raw.len >= 3
-    return "hv.process_spawn_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.process_spawn_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Process.spawn_argv" and cs.args_raw.len >= 3
-    return "hv.process_spawn_argv_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.process_spawn_argv_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   elsif cs.callee == "Process.spawn_argv_env" and cs.args_raw.len >= 4
-    return "hv.process_spawn_argv_env_call_ex(#{cs.args_raw[0]}, #{cs.args_raw[1]}, #{cs.args_raw[2]}, #{cs.args_raw[3]}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
+    return "hv.process_spawn_argv_env_call_ex(#{emit_arg_rewritten(cs, 0)}, #{emit_arg_rewritten(cs, 1)}, #{emit_arg_rewritten(cs, 2)}, #{emit_arg_rewritten(cs, 3)}, #{cs.site_id}, #{orig_e}, #{cs.flow_pc_q8}, #{cs.flow_res_q8}, #{cs.flow_max_res_q8}, #{cs.flow_max_pc_q8}, true)#{q}"
   end
   ""
 end
@@ -128,18 +136,60 @@ def rewrite_nested_cap_calls(raw_expr: String, calls: Array[par.FlowCallSite]) -
   ci: Usize = 0
   while ci < calls.len
     c = calls[ci]
-    if c.nested_calls.len > 0
-      out = rewrite_nested_cap_calls(out, c.nested_calls)
-    end
     if c.is_cap and c.raw_text.len > 0
       rew = emit_cap_call_expr(c)
       if rew.len > 0
         out = replace_first_substr(out, c.raw_text, rew)
       end
+    elsif c.callee == "commit_intent" and c.args_raw.len >= 1 and c.raw_text.len > 0
+      qm_n = ""
+      if c.has_qmark
+        qm_n = "?"
+      end
+      rew_c = "hv.hv_commit_intent(#{emit_arg_rewritten(c, 0)})#{qm_n}"
+      out = replace_first_substr(out, c.raw_text, rew_c)
+    elsif c.nested_calls.len > 0
+      out = rewrite_nested_cap_calls(out, c.nested_calls)
     end
     ci += 1
   end
   out
+end
+
+def emit_nested_sanitizer_notes(out: Array[String], ind: String, active_ctx_var: String, calls: Array[par.FlowCallSite]) -> Void
+  ci: Usize = 0
+  while ci < calls.len
+    c = calls[ci]
+    if c.nested_calls.len > 0
+      emit_nested_sanitizer_notes(out, ind, active_ctx_var, c.nested_calls)
+    end
+    if c.is_sanitizer_call
+      out.push("#{ind}hv.hv_sanitizer_note(\"#{c.callee}\", #{active_ctx_var}.intent_id)\n")
+    end
+    ci += 1
+  end
+end
+
+def rewrite_rhs_expr(raw: String, cs: par.FlowCallSite?, nested: Array[par.FlowCallSite]) -> String
+  if cs != nil
+    if cs.is_cap
+      rew = emit_cap_call_expr(cs)
+      if rew.len > 0
+        return rew
+      end
+    elsif cs.callee == "commit_intent" and cs.args_raw.len >= 1
+      qm_c = ""
+      if cs.has_qmark
+        qm_c = "?"
+      end
+      return "hv.hv_commit_intent(#{emit_arg_rewritten(cs, 0)})#{qm_c}"
+    elsif cs.nested_calls.len > 0
+      return rewrite_nested_cap_calls(raw, cs.nested_calls)
+    end
+  elsif nested.len > 0
+    return rewrite_nested_cap_calls(raw, nested)
+  end
+  raw
 end
 
 def emit_stmts(
@@ -160,35 +210,31 @@ def emit_stmts(
         out.push("#{ind}hv.hv_sanitizer_note(\"#{func_name}\", #{active_ctx_var}.intent_id)\n")
       else
         san_cs = st.rhs_call
-        if san_cs != nil and san_cs.is_sanitizer_call
-          out.push("#{ind}hv.hv_sanitizer_note(\"#{san_cs.callee}\", #{active_ctx_var}.intent_id)\n")
+        if san_cs != nil
+          if san_cs.nested_calls.len > 0
+            emit_nested_sanitizer_notes(out, ind, active_ctx_var, san_cs.nested_calls)
+          end
+          if san_cs.is_sanitizer_call
+            out.push("#{ind}hv.hv_sanitizer_note(\"#{san_cs.callee}\", #{active_ctx_var}.intent_id)\n")
+          end
+        elsif st.nested_calls.len > 0
+          emit_nested_sanitizer_notes(out, ind, active_ctx_var, st.nested_calls)
         end
       end
     end
 
     if st.kind == par.FlowStmtKind.assign_stmt
-      rhs = st.rhs_raw
-      cs = st.rhs_call
-      if cs != nil and cs.is_cap
-        rewritten = emit_cap_call_expr(cs)
-        if rewritten.len > 0
-          rhs = rewritten
-        end
-      elsif cs != nil and cs.callee == "commit_intent" and cs.args_raw.len >= 1
-        qm_c = ""
-        if cs.has_qmark
-          qm_c = "?"
-        end
-        rhs = "hv.hv_commit_intent(#{cs.args_raw[0]})#{qm_c}"
-      elsif st.nested_calls.len > 0
-        rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
+      rhs = rewrite_rhs_expr(st.rhs_raw, st.rhs_call, st.nested_calls)
+      const_pfx = ""
+      if st.is_const
+        const_pfx = "const "
       end
       if st.is_compound_assign
         out.push("#{ind}#{st.target_var} #{st.compound_op} #{rhs}\n")
       elsif st.target_type.len > 0
-        out.push("#{ind}#{st.target_var}: #{st.target_type} = #{rhs}\n")
+        out.push("#{ind}#{const_pfx}#{st.target_var}: #{st.target_type} = #{rhs}\n")
       else
-        out.push("#{ind}#{st.target_var} = #{rhs}\n")
+        out.push("#{ind}#{const_pfx}#{st.target_var} = #{rhs}\n")
       end
     elsif st.kind == par.FlowStmtKind.expr_stmt
       if st.is_commit
@@ -198,29 +244,11 @@ def emit_stmts(
         end
         out.push("#{ind}hv.hv_commit_intent(#{st.commit_ctx})#{qm}\n")
       else
-        rhs = st.rhs_raw
-        cs2 = st.rhs_call
-        if cs2 != nil and cs2.is_cap
-          rewritten2 = emit_cap_call_expr(cs2)
-          if rewritten2.len > 0
-            rhs = rewritten2
-          end
-        elsif st.nested_calls.len > 0
-          rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
-        end
+        rhs = rewrite_rhs_expr(st.rhs_raw, st.rhs_call, st.nested_calls)
         out.push("#{ind}#{rhs}\n")
       end
     elsif st.kind == par.FlowStmtKind.return_stmt
-      rhs = st.rhs_raw
-      cs3 = st.rhs_call
-      if cs3 != nil and cs3.is_cap
-        rewritten3 = emit_cap_call_expr(cs3)
-        if rewritten3.len > 0
-          rhs = rewritten3
-        end
-      elsif st.nested_calls.len > 0
-        rhs = rewrite_nested_cap_calls(rhs, st.nested_calls)
-      end
+      rhs = rewrite_rhs_expr(st.rhs_raw, st.rhs_call, st.nested_calls)
       out.push("#{ind}return #{rhs}\n")
     elsif st.kind == par.FlowStmtKind.if_stmt
       cond = rewrite_nested_cap_calls(st.cond_raw, st.nested_calls)
@@ -257,7 +285,15 @@ def emit_stmts(
     elsif st.kind == par.FlowStmtKind.match_stmt
       scr = rewrite_nested_cap_calls(st.scrutinee_raw, st.nested_calls)
       if st.target_var.len > 0
-        out.push("#{ind}#{st.target_var} = match #{scr}\n")
+        cpfx_m = ""
+        if st.is_const
+          cpfx_m = "const "
+        end
+        if st.target_type.len > 0
+          out.push("#{ind}#{cpfx_m}#{st.target_var}: #{st.target_type} = match #{scr}\n")
+        else
+          out.push("#{ind}#{cpfx_m}#{st.target_var} = match #{scr}\n")
+        end
       else
         out.push("#{ind}match #{scr}\n")
       end
@@ -282,6 +318,10 @@ def emit_stmts(
         out.push("#{ind}when .err(__hv_e_#{ispec.intent_id})\n")
         if ret_type == "I32"
           out.push("#{ind}  return __hv_e_#{ispec.intent_id}.to_u16.to_i32\n")
+        elsif ret_type == "I64"
+          out.push("#{ind}  return __hv_e_#{ispec.intent_id}.to_u16.to_i64\n")
+        elsif ret_type == "Bool"
+          out.push("#{ind}  return false\n")
         elsif ret_type == "Void"
           out.push("#{ind}  return\n")
         else
@@ -292,10 +332,78 @@ def emit_stmts(
         out.push("#{ind}  defer hv.hv_exit_intent(#{cv}, __hv_clean_#{ispec.intent_id})\n")
         emit_stmts(out, st.body, depth + 1, in_sanitizer, func_name, cv, ret_type)
         out.push("#{ind}  __hv_clean_#{ispec.intent_id} = true\n")
+        out.push("#{ind}else\n")
+        if ret_type == "I32"
+          out.push("#{ind}  return hvt.HvErr.intent_violation.to_u16.to_i32\n")
+        elsif ret_type == "I64"
+          out.push("#{ind}  return hvt.HvErr.intent_violation.to_u16.to_i64\n")
+        elsif ret_type == "Bool"
+          out.push("#{ind}  return false\n")
+        elsif ret_type == "Void"
+          out.push("#{ind}  return\n")
+        else
+          out.push("#{ind}  return #{ret_type}.err(hvt.HvErr.intent_violation)\n")
+        end
         out.push("#{ind}end\n")
       end
     end
     i += 1
+  end
+end
+
+def emit_passthrough_block(out: Array[String], prog: par.HvProgram, pass_idx: Usize) -> Void
+  raw = prog.passthroughs[pass_idx]
+  cursor: Usize = 0
+  has_any = false
+  mi: Usize = 0
+  while mi < prog.method_funcs.len
+    mf = prog.method_funcs[mi]
+    if mf.has_method_span and mf.owner_pass_idx == pass_idx and mf.decl_rel_start >= cursor and mf.decl_rel_end >= mf.decl_rel_start and mf.decl_rel_end <= raw.len
+      has_any = true
+      if mf.decl_rel_start > cursor
+        out.push(raw.slice(cursor, mf.decl_rel_start).to_string)
+      end
+      if mf.is_nogc
+        out.push("@[nogc]\n  ")
+      end
+      if mf.is_priv
+        out.push("priv ")
+      end
+      if mf.is_mut_method
+        out.push("mut ")
+      end
+      ps = ""
+      kpi: Usize = 0
+      while kpi < mf.params.len
+        if kpi > 0
+          ps = "#{ps}, "
+        end
+        p = mf.params[kpi]
+        pname = p.name
+        if p.is_field_param
+          pname = "@#{pname}"
+        end
+        ps = "#{ps}#{pname}: #{p.base_type}"
+        kpi += 1
+      end
+      ret_sfx = ""
+      if mf.has_explicit_ret or mf.name != "initialize"
+        ret_sfx = " -> #{mf.ret_type}"
+      end
+      out.push("def #{mf.name}(#{ps})#{ret_sfx}\n")
+      emit_stmts(out, mf.body, 2, mf.is_sanitizer, mf.name, "", mf.ret_type)
+      out.push("  end")
+      cursor = mf.decl_rel_end
+    end
+    mi += 1
+  end
+  if !has_any
+    out.push("\n#{raw}\n")
+  else
+    if cursor < raw.len
+      out.push(raw.slice(cursor, raw.len).to_string)
+    end
+    out.push("\n")
   end
 end
 
@@ -327,7 +435,8 @@ def emit_module_hln(prog: par.HvProgram) -> String
 
   pi: Usize = 0
   while pi < prog.passthroughs.len
-    out.push("\n#{prog.passthroughs[pi]}\n")
+    out.push("\n")
+    emit_passthrough_block(out, prog, pi)
     pi += 1
   end
 
@@ -434,7 +543,8 @@ def emit_target_hln_full(prog: par.HvProgram, worker_prefix: String, use_precomp
 
   pi: Usize = 0
   while pi < prog.passthroughs.len
-    out.push("\n#{prog.passthroughs[pi]}\n")
+    out.push("\n")
+    emit_passthrough_block(out, prog, pi)
     pi += 1
   end
 
@@ -871,6 +981,90 @@ def cleanup_build_temps_ex(tmp_hln: String, tmp_sec_c: String, tmp_sec_o: String
   end
 end
 
+def is_safe_system_lib(name: String) -> Bool
+  name == "c" or name == "m" or name == "pthread" or name == "dl" or name == "rt" or name == "util" or name == "execinfo" or name == "System" or name == "ws2_32" or name == "bcrypt" or name == "advapi32" or name == "kernel32"
+end
+
+def str_starts_with_emit(s: String, prefix: String) -> Bool
+  if s.len < prefix.len
+    return false
+  end
+  sp = s.cstr
+  pp = prefix.cstr
+  i: Usize = 0
+  while i < prefix.len
+    if sp[i] != pp[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+def push_unique_path(out: Array[String], path: String) -> Void
+  i: Usize = 0
+  while i < out.len
+    if out[i] == path
+      return
+    end
+    i += 1
+  end
+  out.push(path)
+end
+
+def is_in_std_lib_dir(path: String, std_dirs: Array[String]) -> Bool
+  i: Usize = 0
+  while i < std_dirs.len
+    pfx = "#{std_dirs[i]}/"
+    if str_starts_with_emit(path, pfx)
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def collect_link_libs_in_dirs(lib_name: String, dirs: Array[String]) -> Array[String]
+  found = Array[String].new()
+  ver_prefix = "lib#{lib_name}.so."
+  dylib_prefix = "lib#{lib_name}."
+  di: Usize = 0
+  while di < dirs.len
+    d = dirs[di]
+    if d.len > 0
+      # Check shared objects before static archives (matching ld/lld precedence) and collect ALL matches.
+      cands = ["#{d}/lib#{lib_name}.so", "#{d}/lib#{lib_name}.dylib", "#{d}/lib#{lib_name}.a", "#{d}/#{lib_name}.lib"]
+      ci: Usize = 0
+      while ci < cands.len
+        if fs.exists(cands[ci]) and !fs.is_dir(cands[ci])
+          push_unique_path(found, cands[ci])
+        end
+        ci += 1
+      end
+      # Also collect versioned shared libraries (lib<name>.so.* and macOS lib<name>.*.dylib).
+      match fs.list_names(d)
+      when .ok(names)
+        ni: Usize = 0
+        while ni < names.len
+          nm = names[ni]
+          is_so_ver = str_starts_with_emit(nm, ver_prefix)
+          is_dylib_ver = str_starts_with_emit(nm, dylib_prefix) and str_ends_with_emit(nm, ".dylib")
+          if is_so_ver or is_dylib_ver
+            full_p = "#{d}/#{nm}"
+            if !fs.is_dir(full_p)
+              push_unique_path(found, full_p)
+            end
+          end
+          ni += 1
+        end
+      when .err(_)
+      end
+    end
+    di += 1
+  end
+  found
+end
+
 def build_executable_ex(
   entry_path: String,
   src: String,
@@ -897,6 +1091,42 @@ def build_executable_ex(
         return 1
       end
       ci += 1
+    end
+    # Scan matching library candidates across ALL -L dirs AND system dirs for non-core libs
+    # so a clean static archive in -L cannot mask a ctor-bearing shared library in system dirs.
+    std_lib_dirs = ["/opt/homebrew/lib", "/usr/local/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/lib"]
+    li: Usize = 0
+    while li < link_libs.len
+      lname = link_libs[li]
+      found_libs = collect_link_libs_in_dirs(lname, lib_dirs)
+      if !is_safe_system_lib(lname)
+        found_sys = collect_link_libs_in_dirs(lname, std_lib_dirs)
+        si0: Usize = 0
+        while si0 < found_sys.len
+          push_unique_path(found_libs, found_sys[si0])
+          si0 += 1
+        end
+      end
+      if found_libs.len > 0
+        fi: Usize = 0
+        while fi < found_libs.len
+          lp = found_libs[fi]
+          # Core system libs inside standard OS library dirs (e.g. /usr/lib/.../libc.so or libc.a)
+          # are trusted baseline runtime deps; custom overrides in non-system -L dirs are still scanned.
+          if !(is_safe_system_lib(lname) and is_in_std_lib_dir(lp, std_lib_dirs))
+            lctor = bcg.find_obj_or_archive_init_ctor(lp)
+            if lctor.len > 0
+              proc.eputs("hvc build: rejected static constructor section '#{lctor}' in '-l#{lname}' ('#{lp}') under --policy=strict")
+              return 1
+            end
+          end
+          fi += 1
+        end
+      elsif !is_safe_system_lib(lname)
+        proc.eputs("hvc build: cannot locate '-l#{lname}' to verify absence of static constructors under --policy=strict")
+        return 1
+      end
+      li += 1
     end
   end
 

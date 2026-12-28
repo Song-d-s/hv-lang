@@ -84,6 +84,26 @@ def parse_pos_int(s: String) -> I64
   v
 end
 
+def is_valid_worker_prefix(s: String) -> Bool
+  if s.len == 0
+    return false
+  end
+  p = s.cstr
+  c0 = p[0]
+  if !((c0 >= 97 and c0 <= 122) or c0 == 95)
+    return false
+  end
+  i: Usize = 1
+  while i < s.len
+    c = p[i]
+    if !((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95)
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 def str_less_cli(a: String, b: String) -> Bool
   ap = a.cstr
   bp = b.cstr
@@ -305,15 +325,31 @@ def main() -> I32
         gi += 1
       elsif ga == "--max-branch-bits" and gi + 1 < argv.len
         g_max_b = parse_pos_int(argv[gi + 1])
+        if g_max_b < 0 or g_max_b > 255
+          proc.eputs("hvc build-guest: --max-branch-bits must be 0..255")
+          return 1
+        end
         gi += 2
       elsif str_starts_with(ga, "--max-branch-bits=")
         g_max_b = parse_pos_int(str_tail(ga, 18))
+        if g_max_b < 0 or g_max_b > 255
+          proc.eputs("hvc build-guest: --max-branch-bits must be 0..255")
+          return 1
+        end
         gi += 1
       elsif ga == "--max-residual-bits" and gi + 1 < argv.len
         g_max_r = parse_pos_int(argv[gi + 1])
+        if g_max_r < 0 or g_max_r > 255
+          proc.eputs("hvc build-guest: --max-residual-bits must be 0..255")
+          return 1
+        end
         gi += 2
       elsif str_starts_with(ga, "--max-residual-bits=")
         g_max_r = parse_pos_int(str_tail(ga, 20))
+        if g_max_r < 0 or g_max_r > 255
+          proc.eputs("hvc build-guest: --max-residual-bits must be 0..255")
+          return 1
+        end
         gi += 1
       elsif ga == "--explain"
         g_explain = true
@@ -423,9 +459,17 @@ def main() -> I32
       i += 1
     elsif a == "--worker-entry" and i + 1 < argv.len
       worker_prefix = argv[i + 1]
+      if !is_valid_worker_prefix(worker_prefix)
+        proc.eputs("hvc: invalid --worker-entry prefix '#{worker_prefix}' (expected [a-z_][a-z0-9_]*)")
+        return 1
+      end
       i += 2
     elsif str_starts_with(a, "--worker-entry=")
       worker_prefix = str_tail(a, 15)
+      if !is_valid_worker_prefix(worker_prefix)
+        proc.eputs("hvc: invalid --worker-entry prefix '#{worker_prefix}' (expected [a-z_][a-z0-9_]*)")
+        return 1
+      end
       i += 1
     elsif a == "--attest"
       attested = true
@@ -440,6 +484,10 @@ def main() -> I32
       i += 1
     elsif str_starts_with(a, "--backend=")
       backend = str_tail(a, 10)
+      if backend != "llvm" and backend != "c11" and backend != "c"
+        proc.eputs("hvc: invalid backend '#{backend}' (expected llvm or c11)")
+        return 1
+      end
       i += 1
     elsif str_starts_with(a, "--policy=")
       pv = str_tail(a, 9)

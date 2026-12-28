@@ -399,7 +399,7 @@ end
 
 @[nogc]
 def host_cap_reads_arg1_payload(cap_id: U16) -> Bool
-  cap_id == HostCap.fs_write.to_u16 or cap_id == HostCap.net_dial.to_u16 or cap_id == HostCap.crypto_sign.to_u16 or cap_id == HostCap.opaque_transform.to_u16
+  cap_id == HostCap.fs_write.to_u16 or cap_id == HostCap.net_dial.to_u16 or cap_id == HostCap.net_listen.to_u16 or cap_id == HostCap.process_spawn.to_u16 or cap_id == HostCap.crypto_sign.to_u16 or cap_id == HostCap.opaque_transform.to_u16
 end
 
 @[nogc]
@@ -966,6 +966,9 @@ def vm_step_until_trap(
       vm.pc += 1
     elsif op == HvgmOp.jmp.to_u8
       rel_j = sign_extend_i16(imm16)
+      if rel_j <= 0 and is_untrusted_origin(vm.cur_pc_origin)
+        vm.cur_pc_q8 = 0xFFFF
+      end
       vm.pc = (vm.pc.to_i64 + rel_j).to_u32
     elsif op == HvgmOp.jz.to_u8 or op == HvgmOp.jnz.to_u8
       ctag_b = vm.rtags[dst]
@@ -1065,8 +1068,12 @@ def vm_step_until_trap(
       if host_cap_reads_arg1_payload(cap_id)
         p1u = a1_ptr.to_usize
         l1u = a1_len.to_usize
+        check_arg1_nul = (cap_id == HostCap.process_spawn.to_u16)
         s1: Usize = 0
         while s1 < l1u
+          if check_arg1_nul and mem[p1u + s1] == 0
+            return set_trap(vm, VmTrap.provenance_violation)
+          end
           jt_hc = tag_join(jt_hc, shadow[p1u + s1])
           s1 += 1
         end
@@ -1115,9 +1122,10 @@ def vm_resume_ok(vm: Ptr[GuestVm], ret_val: I64, ret_orig: hvt.Origin, res_charg
   dst = vm.pending.dst_reg.to_usize
   in_res = tag_res_q8(vm.pending.joined_tag)
   eff_res = sat_add_q8(in_res, res_charge_q8)
+  eff_pc = max_u16(tag_pc_q8(vm.pending.joined_tag), vm.cur_pc_q8)
   eff_orig = hvt.origin_join(hvt.origin_join(tag_origin(vm.pending.joined_tag), ret_orig), vm.cur_pc_origin)
   vm.regs[dst] = ret_val
-  vm.rtags[dst] = pack_tag(eff_orig, vm.cur_pc_q8, eff_res)
+  vm.rtags[dst] = pack_tag(eff_orig, eff_pc, eff_res)
   vm.pc += 1
   vm.status = VmStatus.ready
   true
@@ -1144,11 +1152,12 @@ def vm_resume_bytes(
   end
   in_res = tag_res_q8(vm.pending.joined_tag)
   eff_res = sat_add_q8(in_res, res_charge_q8)
+  eff_pc = max_u16(tag_pc_q8(vm.pending.joined_tag), vm.cur_pc_q8)
   eff_orig = hvt.origin_join(ret_orig, vm.cur_pc_origin)
   if host_cap_reads_arg1_payload(vm.pending.cap_id)
     eff_orig = hvt.origin_join(tag_origin(vm.pending.joined_tag), eff_orig)
   end
-  out_tag = pack_tag(eff_orig, vm.cur_pc_q8, eff_res)
+  out_tag = pack_tag(eff_orig, eff_pc, eff_res)
   i: Usize = 0
   while i < data.len
     mem[dst_ptr + i] = data[i]

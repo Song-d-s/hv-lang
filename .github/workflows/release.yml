@@ -120,7 +120,7 @@ jobs:
             dist/SHA256SUMS-linux-aarch64.txt
 
   package-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -348,6 +348,34 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
           "$hash  $pkgName.zip" | Set-Content -Encoding ascii (Join-Path $PWD 'dist\SHA256SUMS-windows-x86_64.txt')
           Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Scan Windows x86_64 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ inputs.version }}'
+          $zipPath = Join-Path $PWD "dist\hv-$ver-windows-x86_64.zip"
+          $scanDir = Join-Path $env:TEMP "hv-win-scan-$ver"
+          if (Test-Path $scanDir) { Remove-Item -Recurse -Force $scanDir }
+          Expand-Archive -Path $zipPath -DestinationPath $scanDir -Force
+          $secretRx = '(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16})'
+          $privIpRx = '\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b'
+          $hits = @()
+          foreach ($f in Get-ChildItem -Path $scanDir -Recurse -File) {
+            $ext = $f.Extension.ToLower()
+            $text = if ($ext -in @('.exe', '.obj', '.lib', '.dll')) {
+              $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+              [System.Text.Encoding]::ASCII.GetString($bytes)
+            } else {
+              Get-Content -Raw -Path $f.FullName
+            }
+            if ($text -match $secretRx) { $hits += "$($f.FullName): secret ($($Matches[0]))" }
+            if ($text -match $privIpRx) { $hits += "$($f.FullName): private_ip ($($Matches[0]))" }
+          }
+          Remove-Item -Recurse -Force $scanDir
+          if ($hits.Count -gt 0) {
+            throw "Scan failed:`n$($hits -join "`n")"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
