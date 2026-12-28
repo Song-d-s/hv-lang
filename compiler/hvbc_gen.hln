@@ -546,6 +546,12 @@ def find_elf64_init_ctor_section(bin: Slice[U8]) -> String
         dyn_off = binary.get_u64_le(bin, ph + 8).to_usize
         dyn_sz = binary.get_u64_le(bin, ph + 32).to_usize
         if dyn_off <= bin.len and dyn_sz <= bin.len - dyn_off
+          has_init_arr = false
+          saw_init_arr_sz = false
+          init_arr_sz: U64 = 0
+          has_preinit_arr = false
+          saw_preinit_arr_sz = false
+          preinit_arr_sz: U64 = 0
           doff = dyn_off
           while doff + 16 <= dyn_off + dyn_sz
             d_tag = binary.get_u64_le(bin, doff)
@@ -554,12 +560,24 @@ def find_elf64_init_ctor_section(bin: Slice[U8]) -> String
               break
             elsif d_tag == 12 and d_val != 0
               return "DT_INIT"
-            elsif (d_tag == 25 or d_tag == 27) and d_val != 0
-              return "DT_INIT_ARRAY"
-            elsif (d_tag == 32 or d_tag == 33) and d_val != 0
-              return "DT_PREINIT_ARRAY"
+            elsif d_tag == 25 and d_val != 0
+              has_init_arr = true
+            elsif d_tag == 27
+              saw_init_arr_sz = true
+              init_arr_sz = d_val
+            elsif d_tag == 32 and d_val != 0
+              has_preinit_arr = true
+            elsif d_tag == 33
+              saw_preinit_arr_sz = true
+              preinit_arr_sz = d_val
             end
             doff += 16
+          end
+          if init_arr_sz != 0 or (has_init_arr and !saw_init_arr_sz)
+            return "DT_INIT_ARRAY"
+          end
+          if preinit_arr_sz != 0 or (has_preinit_arr and !saw_preinit_arr_sz)
+            return "DT_PREINIT_ARRAY"
           end
         end
       end
@@ -680,6 +698,60 @@ def find_coff_init_ctor_section(bin: Slice[U8]) -> String
   ""
 end
 
+def hvbc_get_u32_be(bin: Slice[U8], off: Usize) -> U32
+  (bin[off].to_u32 << 24) | (bin[off + 1].to_u32 << 16) | (bin[off + 2].to_u32 << 8) | bin[off + 3].to_u32
+end
+
+def hvbc_get_u64_be(bin: Slice[U8], off: Usize) -> U64
+  (hvbc_get_u32_be(bin, off).to_u64 << 32) | hvbc_get_u32_be(bin, off + 4).to_u64
+end
+
+def find_fat_macho_init_ctor_section(bin: Slice[U8]) -> String
+  if bin.len < 8
+    return "unverified-link-input"
+  end
+  fmagic = hvbc_get_u32_be(bin, 0)
+  if fmagic != 0xCAFEBABE and fmagic != 0xCAFEBABF
+    return ""
+  end
+  nfat = hvbc_get_u32_be(bin, 4).to_usize
+  is_fat64 = (fmagic == 0xCAFEBABF)
+  entry_sz: Usize = 20
+  if is_fat64
+    entry_sz = 32
+  end
+  if nfat == 0 or nfat > (bin.len - 8) / entry_sz
+    return "unverified-link-input"
+  end
+  fi: Usize = 0
+  while fi < nfat
+    eoff = 8 + fi * entry_sz
+    slice_off: U64 = 0
+    slice_sz: U64 = 0
+    if is_fat64
+      slice_off = hvbc_get_u64_be(bin, eoff + 8)
+      slice_sz = hvbc_get_u64_be(bin, eoff + 16)
+    else
+      slice_off = hvbc_get_u32_be(bin, eoff + 8).to_u64
+      slice_sz = hvbc_get_u32_be(bin, eoff + 12).to_u64
+    end
+    if slice_off > bin.len.to_u64 or slice_sz > bin.len.to_u64 - slice_off or slice_sz < 32
+      return "unverified-link-input"
+    end
+    sub = bin.slice(slice_off.to_usize, (slice_off + slice_sz).to_usize)
+    sub_is_macho64 = (sub.len >= 32 and binary.get_u32_le(sub, 0) == 0xFEEDFACF)
+    if !sub_is_macho64
+      return "unverified-link-input"
+    end
+    hit = find_macho64_init_ctor_section(sub)
+    if hit.len > 0
+      return hit
+    end
+    fi += 1
+  end
+  ""
+end
+
 def find_obj_init_ctor_any(bin: Slice[U8]) -> String
   r1 = find_elf64_init_ctor_section(bin)
   if r1.len > 0
@@ -688,6 +760,12 @@ def find_obj_init_ctor_any(bin: Slice[U8]) -> String
   r2 = find_macho64_init_ctor_section(bin)
   if r2.len > 0
     return r2
+  end
+  if bin.len >= 8
+    fm = hvbc_get_u32_be(bin, 0)
+    if fm == 0xCAFEBABE or fm == 0xCAFEBABF
+      return find_fat_macho_init_ctor_section(bin)
+    end
   end
   find_coff_init_ctor_section(bin)
 end
@@ -711,19 +789,22 @@ def find_obj_or_archive_init_ctor(path: String) -> String
   # Unix/COFF ar archive magic: "!<arch>\n"
   if sl.len >= 8 and sl[0] == 33 and sl[1] == 60 and sl[2] == 97 and sl[3] == 114 and sl[4] == 99 and sl[5] == 104 and sl[6] == 62 and sl[7] == 10
     off: Usize = 8
-    while off + 60 <= sl.len
+    while off < sl.len
+      if off + 60 > sl.len
+        return "unverified-link-input"
+      end
       hdr = sl.slice(off, off + 60)
       if hdr[58] != 96 or hdr[59] != 10
-        break
+        return "unverified-link-input"
       end
       msz_i = parse_ar_decimal_size(hdr)
       if msz_i < 0
-        break
+        return "unverified-link-input"
       end
       msz = msz_i.to_usize
       data_off = off + 60
       if msz > sl.len - data_off
-        break
+        return "unverified-link-input"
       end
       if msz >= 20
         obj_off = data_off
@@ -732,14 +813,23 @@ def find_obj_or_archive_init_ctor(path: String) -> String
         if hdr[0] == 35 and hdr[1] == 49 and hdr[2] == 47
           nlen: Usize = 0
           ni: Usize = 3
+          seen_dig = false
           while ni < 16 and hdr[ni] >= 48 and hdr[ni] <= 57
+            seen_dig = true
             nlen = nlen * 10 + (hdr[ni] - 48).to_usize
             ni += 1
           end
-          if nlen > 0 and nlen < obj_len
-            obj_off += nlen
-            obj_len -= nlen
+          while ni < 16
+            if hdr[ni] != 32
+              return "unverified-link-input"
+            end
+            ni += 1
           end
+          if !seen_dig or nlen == 0 or nlen >= obj_len
+            return "unverified-link-input"
+          end
+          obj_off += nlen
+          obj_len -= nlen
         end
         if obj_len >= 20
           found = find_obj_init_ctor_any(sl.slice(obj_off, obj_off + obj_len))
@@ -750,7 +840,11 @@ def find_obj_or_archive_init_ctor(path: String) -> String
       end
       next_off = data_off + msz
       if (msz & 1) == 1
-        next_off += 1
+        if next_off < sl.len
+          next_off += 1
+        else
+          return "unverified-link-input"
+        end
       end
       off = next_off
     end
@@ -759,8 +853,9 @@ def find_obj_or_archive_init_ctor(path: String) -> String
   # Require a recognized binary object/shared-lib format so linker scripts or unknown archives cannot bypass scanning.
   is_elf64 = (sl.len >= 64 and sl[0] == 0x7F and sl[1] == 69 and sl[2] == 76 and sl[3] == 70 and sl[4] == 2 and sl[5] == 1)
   is_macho64 = (sl.len >= 32 and binary.get_u32_le(sl, 0) == 0xFEEDFACF)
+  is_fat_macho = (sl.len >= 8 and (hvbc_get_u32_be(sl, 0) == 0xCAFEBABE or hvbc_get_u32_be(sl, 0) == 0xCAFEBABF))
   is_coff = (sl.len >= 20 and (binary.get_u16_le(sl, 0) == 0x8664 or binary.get_u16_le(sl, 0) == 0xAA64))
-  if !is_elf64 and !is_macho64 and !is_coff
+  if !is_elf64 and !is_macho64 and !is_fat_macho and !is_coff
     return "unverified-link-input"
   end
   find_obj_init_ctor_any(sl)
@@ -1020,7 +1115,7 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
       puts("  attested      : #{att}")
       puts("  source_merkle : #{src_hex}")
       puts("  hvbc_blake3   : #{bc_hex}")
-      if ver.verify_note_hv(note.as_slice.slice(0, 192), bc.as_slice) != hvt.VerifyErr.ok
+      if ver.verify_note_hv(note.as_slice, bc.as_slice) != hvt.VerifyErr.ok
         puts("  WARNING: .note.hv integrity/signature verification FAILED!")
         return 126
       end

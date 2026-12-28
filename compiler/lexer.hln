@@ -141,6 +141,31 @@ def lex_source(src: String) -> Array[Tok]
               end
               i += 1
             end
+          elsif p[i] == 39
+            # Skip single-quoted character literals (e.g. '"') so they do not toggle inner_str.
+            buf.push(p[i])
+            i += 1
+            col += 1
+            if i < n and p[i] == 92 and i + 1 < n
+              buf.push(p[i])
+              buf.push(p[i + 1])
+              i += 2
+              col += 2
+            elsif i < n and p[i] != 39
+              buf.push(p[i])
+              if p[i] == 10
+                line += 1
+                col = 1
+              else
+                col += 1
+              end
+              i += 1
+            end
+            if i < n and p[i] == 39
+              buf.push(p[i])
+              i += 1
+              col += 1
+            end
           else
             if p[i] == 34
               inner_str = true

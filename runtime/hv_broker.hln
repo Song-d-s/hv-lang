@@ -737,6 +737,28 @@ def copy_bytes_priv(dst: Ptr[U8], src: Ptr[U8], len: Usize) -> Void
 end
 
 @[nogc]
+def cbit_for_ipc_op(op: U16) -> U32
+  if op == IpcOp.fs_read.to_u16 or op == IpcOp.fs_stat.to_u16 or op == IpcOp.fs_list_dir.to_u16
+    return hvt.cap_bit(hvt.Cap.fs_read)
+  elsif op == IpcOp.fs_write.to_u16
+    return hvt.cap_bit(hvt.Cap.fs_write)
+  elsif op == IpcOp.fs_delete.to_u16
+    return hvt.cap_bit(hvt.Cap.fs_delete)
+  elsif op == IpcOp.net_send.to_u16
+    return hvt.cap_bit(hvt.Cap.net_dial)
+  elsif op == IpcOp.net_listen.to_u16
+    return hvt.cap_bit(hvt.Cap.net_listen)
+  elsif op == IpcOp.env_get.to_u16
+    return hvt.cap_bit(hvt.Cap.env_read)
+  elsif op == IpcOp.crypto_sign.to_u16 or op == IpcOp.crypto_pubkey.to_u16 or op == IpcOp.crypto_seal.to_u16 or op == IpcOp.crypto_unseal.to_u16
+    return hvt.cap_bit(hvt.Cap.crypto_sign)
+  elsif op == IpcOp.process_spawn.to_u16
+    return hvt.cap_bit(hvt.Cap.process_spawn)
+  end
+  0
+end
+
+@[nogc]
 def cap_bit_from_action(param_u64: U64, fallback_bit: U32) -> U32
   if param_u64 >= 1 and param_u64 <= 8
     return 1.to_u32 << (param_u64.to_u32 - 1)
@@ -965,7 +987,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
             ev_b.regs[2] = rate_hz.to_i64
             act_b = vm.dispatch_event(img, layout, hvt.EventKind.ipc_burst, &ev_b)
             if active_depth > 0
-              b_rc = apply_policy_action(img, layout, &intents[active_depth - 1], &fido_cred, next_cid, 0, act_b, &resp)
+              b_rc = apply_policy_action(img, layout, &intents[active_depth - 1], &fido_cred, next_cid, cbit_for_ipc_op(req.op), act_b, &resp)
               if b_rc == 2
                 running = false
               elsif b_rc == 1
@@ -1727,6 +1749,8 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                     discard_all_staged(slot)
                     resp.err_code = hvt.HvErr.io_error.to_u16
                   end
+                else
+                  discard_all_staged(slot)
                 end
               else
                 discard_all_staged(slot)
@@ -1834,7 +1858,10 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                     if (req.flags & 2) != 0 and req.aux0 > decl_egress
                       decl_egress = req.aux0
                     end
-                    if slot.desc.egress_bytes_max > 0 and (slot.egress_bytes.to_u64 + decl_egress) > slot.desc.egress_bytes_max.to_u64
+                    max_eg = slot.desc.egress_bytes_max.to_u64
+                    used_eg = slot.egress_bytes.to_u64
+                    eg_over = (used_eg > max_eg) or (decl_egress > (max_eg - used_eg))
+                    if slot.desc.egress_bytes_max > 0 and eg_over
                       resp.err_code = hvt.HvErr.egress_exceeded.to_u16
                       ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig2, hvt.CommitStatus.denied, eff_pc2, eff_res2, 0, ipc.hv_os_make_slice_u8(&priv_data[0], 0))
                       last_cid = cid
@@ -1932,7 +1959,10 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                     slot.dca_state = nx2
                     slot.op_count += 1
                     resp.dca_state = slot.dca_state
-                    if slot.desc.egress_bytes_max > 0 and (slot.egress_bytes.to_u64 + d_len.to_u64) > slot.desc.egress_bytes_max.to_u64
+                    max_eg_l = slot.desc.egress_bytes_max.to_u64
+                    used_eg_l = slot.egress_bytes.to_u64
+                    eg_over_l = (used_eg_l > max_eg_l) or (d_len.to_u64 > (max_eg_l - used_eg_l))
+                    if slot.desc.egress_bytes_max > 0 and eg_over_l
                       resp.err_code = hvt.HvErr.egress_exceeded.to_u16
                       ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig2, hvt.CommitStatus.denied, eff_pc2, eff_res2, 0, ipc.hv_os_make_slice_u8(&priv_data[0], 0))
                     elsif slot.desc.net_allow_off == 0xFFFFFFFF

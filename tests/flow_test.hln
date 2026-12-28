@@ -406,3 +406,9 @@ def test_nested_intent_auth_and_hln_import_guards() -> Void
   r_pb2 = check_src(ptr_bad, true, false)
   t.assert(r_pb2.errors.len >= 2, "NEW-H3: pointer dereference mutation and sibling alias propagate origin and res_bits")
 end
+
+def test_lexer_char_literal_in_interpolation() -> Void
+  src = "def f(c: U8) -> String\n  return \"q=\#{c == '\"'}!\"\nend\n"
+  r = check_src(src, true, false)
+  t.assert_eq(r.errors.len, 0, "char literal '\"' inside string interpolation lexes and checks cleanly")
+end

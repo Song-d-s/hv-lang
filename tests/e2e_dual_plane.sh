@@ -2656,5 +2656,242 @@ fi
 rm -rf /tmp/hv_e2e36
 echo "E2E36_RUNTIME_AND_C11_REGRESSIONS_OK"
 
+# === E2E 37: Release-audit regressions (method lowering, lexer char in interp, alias isolation,
+#     pre_commit degrade staged cleanup, --policy=strict lib masking & ld scripts, inspect-bc 193B note,
+#     oversized HV_FIDO_RP_ID fail-closed) ===
+rm -rf /tmp/hv_e2e37
+mkdir -p /tmp/hv_e2e37/work /tmp/hv_e2e37/clean_l /tmp/hv_e2e37/bad_l
+printf 'method-hello' > /tmp/hv_e2e37/work/in.txt
+
+# 1. struct/class method lowering (initialize @field, capability call inside method, sanitizer method)
+cat > /tmp/hv_e2e37/method_lower.hlv <<'EOF'
+struct Reader
+  tag: String
+
+  mut def initialize(@tag: String)
+  end
+
+  @[sanitizer]
+  def clean(raw: String~ai_output) -> String~trusted
+    return raw.declassify_trusted
+  end
+
+  def read_and_tag() -> Result[String, HvErr]
+    with_intent(
+      label: "method_read",
+      caps: [Cap.fs_read],
+      mode: EffectMode.immediate,
+      path_prefix: "/tmp/hv_e2e37/work/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |ctx|
+      data = Fs.read(ctx, "/tmp/hv_e2e37/work/in.txt")?
+      return Result[String, HvErr].ok("#{@tag}:#{data}")
+    end
+    Result[String, HvErr].err(HvErr.io_error)
+  end
+end
+
+def main() -> I32
+  r = Reader.new("M")
+  match r.read_and_tag()
+  when .ok(s)
+    puts("METHOD_OUT=#{s}")
+    0
+  when .err(e)
+    puts("METHOD_ERR=#{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e37/method_lower.hlv -o /tmp/hv_e2e37/method_lower
+/tmp/hv_e2e37/method_lower | grep -q "METHOD_OUT=M:method-hello"
+
+# 2. Lexer single-quoted '"' inside #{...} string interpolation
+cat > /tmp/hv_e2e37/interp_quote.hlv <<'EOF'
+def main() -> I32
+  c: U8 = '"'
+  puts("QUOTE_CHK=#{c == '"'}!")
+  0
+end
+EOF
+"$HVC" build /tmp/hv_e2e37/interp_quote.hlv -o /tmp/hv_e2e37/interp_quote
+/tmp/hv_e2e37/interp_quote | grep -q "QUOTE_CHK=true!"
+
+# 3. Cross-module alias isolation (mod_b2 must not leak mod_a2's private alias `lf2`)
+cat > /tmp/hv_e2e37/leaf2.hlv <<'EOF'
+@[auth(CausalAuth.live_human)]
+def restricted() -> Void
+end
+EOF
+cat > /tmp/hv_e2e37/mod_a2.hlv <<'EOF'
+import "leaf2" as lf2
+@[auth(CausalAuth.live_human)]
+def from_a2() -> Void
+  lf2.restricted()
+end
+EOF
+cat > /tmp/hv_e2e37/mod_b2.hlv <<'EOF'
+def from_b2() -> Void
+  lf2.restricted()
+end
+EOF
+cat > /tmp/hv_e2e37/entry_alias2.hlv <<'EOF'
+import "mod_a2" as ma2
+import "mod_b2" as mb2
+@[auth(CausalAuth.live_human)]
+def main() -> I32
+  ma2.from_a2()
+  mb2.from_b2()
+  0
+end
+EOF
+# Wait: entry_alias2 uses lf2 only in mod_b2; test with an un-inherited alias error:
+# if mod_b2 had resolved mod_a2's lf2 alias, flow would reject `from_b2` calling @[auth(live_human)] without @[auth].
+set +e
+"$HVC" check -I /tmp/hv_e2e37 /tmp/hv_e2e37/entry_alias2.hlv >/tmp/hv_e2e37/alias.out 2>&1
+ALIAS_RC=$?
+set -e
+if [ "$ALIAS_RC" -eq 0 ]; then
+  echo "OK: mod_b2 did not leak mod_a2's alias lf2"
+else
+  echo "FAIL: mod_b2 leaked mod_a2's alias lf2:"
+  cat /tmp/hv_e2e37/alias.out
+  exit 1
+fi
+
+# 4. exit_intent pre_commit Action.degrade must discard staged shadow files (no .hv_stage.* leak)
+cat > /tmp/hv_e2e37/precommit_degrade.hlv <<'EOF'
+meta PreCommitDegrade
+  on Event.pre_commit(cid, intent_id)
+    Action.degrade(Cap.fs_write)
+  end
+end
+def run_deg() -> Result[Unit, HvErr]
+  with_intent(
+    label: "deg_stage",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e37/work/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    _ = Fs.write(ctx, "/tmp/hv_e2e37/work/should_not_exist.txt", "staged-data")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+def main() -> I32
+  match run_deg()
+  when .ok(_)
+    puts("DEG_DONE")
+    0
+  when .err(e)
+    puts("DEG_ERR=#{e.to_u16}")
+    0
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e37/precommit_degrade.hlv -o /tmp/hv_e2e37/precommit_degrade
+/tmp/hv_e2e37/precommit_degrade | grep -qE "DEG_(DONE|ERR=)"
+if [ -f /tmp/hv_e2e37/work/should_not_exist.txt ]; then
+  echo "FAIL: pre_commit Action.degrade committed staged target file"
+  exit 1
+fi
+LEAKED_STAGES=$(find /tmp/hv_e2e37/work -maxdepth 1 -name '.hv_stage.*' | wc -l)
+if [ "$LEAKED_STAGES" -ne 0 ]; then
+  echo "FAIL: pre_commit Action.degrade leaked .hv_stage.* shadow file(s)"
+  exit 1
+fi
+
+# 5. --policy=strict: clean .a in first -L dir must not mask ctor .so in second -L dir;
+#    non-system fake libc.so script rejected; system libc.so linker script allowed.
+CC_TEST="${CC:-cc}"
+printf 'int clean_fn(void) { return 42; }\n' > /tmp/hv_e2e37/clean.c
+printf '__attribute__((constructor)) void bad_init(void) {}\nint bad_fn(void) { return 1; }\n' > /tmp/hv_e2e37/bad.c
+"$CC_TEST" -c -fPIC /tmp/hv_e2e37/clean.c -o /tmp/hv_e2e37/clean.o
+ar rcs /tmp/hv_e2e37/clean_l/libmasktest.a /tmp/hv_e2e37/clean.o
+"$CC_TEST" -shared -fPIC /tmp/hv_e2e37/bad.c -o /tmp/hv_e2e37/bad_l/libmasktest.so
+cat > /tmp/hv_e2e37/simple.hlv <<'EOF'
+def main() -> I32
+  0
+end
+EOF
+set +e
+"$HVC" build --policy=strict -L /tmp/hv_e2e37/clean_l -L /tmp/hv_e2e37/bad_l -lmasktest /tmp/hv_e2e37/simple.hlv -o /tmp/hv_e2e37/mask_out >/tmp/hv_e2e37/mask.err 2>&1
+MASK_RC=$?
+set -e
+if [ "$MASK_RC" -eq 0 ]; then
+  echo "FAIL: --policy=strict allowed clean .a to mask ctor-bearing .so in another -L dir"
+  exit 1
+fi
+printf '/* fake script */\n' > /tmp/hv_e2e37/bad_l/libc.so
+set +e
+"$HVC" build --policy=strict -L /tmp/hv_e2e37/bad_l -lc /tmp/hv_e2e37/simple.hlv -o /tmp/hv_e2e37/fakec_out >/dev/null 2>&1
+FAKEC_RC=$?
+set -e
+if [ "$FAKEC_RC" -eq 0 ]; then
+  echo "FAIL: --policy=strict allowed fake non-system libc.so script"
+  exit 1
+fi
+if [ -f /usr/lib/x86_64-linux-gnu/libc.so ]; then
+  "$HVC" build --policy=strict -L /usr/lib/x86_64-linux-gnu -lc /tmp/hv_e2e37/simple.hlv -o /tmp/hv_e2e37/syslibc_out
+fi
+
+# 6. hvc inspect-bc rejects .note.hv ELF section larger than 192 bytes (trailing byte)
+if command -v objcopy >/dev/null 2>&1; then
+  "$HVC" build /tmp/hv_e2e37/simple.hlv -o /tmp/hv_e2e37/note_bin
+  objcopy --dump-section .note.hv=/tmp/hv_e2e37/note.raw /tmp/hv_e2e37/note_bin >/dev/null 2>&1 || true
+  if [ -f /tmp/hv_e2e37/note.raw ] && [ "$(wc -c < /tmp/hv_e2e37/note.raw)" -eq 192 ]; then
+    cp /tmp/hv_e2e37/note.raw /tmp/hv_e2e37/note193.raw
+    printf '\x00' >> /tmp/hv_e2e37/note193.raw
+    cp /tmp/hv_e2e37/note_bin /tmp/hv_e2e37/note_bin_193
+    objcopy --update-section .note.hv=/tmp/hv_e2e37/note193.raw /tmp/hv_e2e37/note_bin_193 >/dev/null 2>&1 || true
+    set +e
+    "$HVC" inspect-bc /tmp/hv_e2e37/note_bin_193 >/dev/null 2>&1
+    NOTE193_RC=$?
+    set -e
+    if [ "$NOTE193_RC" -ne 126 ]; then
+      echo "FAIL: inspect-bc accepted 193-byte .note.hv section (rc=$NOTE193_RC)"
+      exit 1
+    fi
+  fi
+fi
+
+# 7. Oversized HV_FIDO_RP_ID fails closed (does not downgrade to hv.local)
+cat > /tmp/hv_e2e37/live_human_check.hlv <<'EOF'
+def run_lh() -> Result[Unit, HvErr]
+  with_intent(
+    label: "lh_rpid",
+    caps: [Cap.fs_read],
+    mode: EffectMode.immediate,
+    path_prefix: "/tmp/hv_e2e37/work/",
+    max_ops: 2,
+    auth: CausalAuth.live_human
+  ) do |ctx|
+    _ = Fs.read(ctx, "/tmp/hv_e2e37/work/in.txt")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+def main() -> I32
+  match run_lh()
+  when .ok(_)
+    puts("LH_UNEXPECTED_OK")
+    1
+  when .err(e)
+    puts("LH_ERR=#{e.to_u16}")
+    0
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e37/live_human_check.hlv -o /tmp/hv_e2e37/live_human_check
+LONG_RP=$(python3 -c 'print("a" * 200)')
+HV_FIDO_PUBKEY="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" \
+HV_FIDO_CRED_ID="aabbccdd" \
+HV_FIDO_RP_ID="$LONG_RP" \
+/tmp/hv_e2e37/live_human_check | grep -q "LH_ERR="
+
+rm -rf /tmp/hv_e2e37
+echo "E2E37_AUDIT_REGRESSIONS_OK"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

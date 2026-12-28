@@ -5,6 +5,7 @@
 # deterministic Q8.8 VM evaluation, and Shannon byte entropy.
 
 import "std/test" as t
+import "std/fs" as fs
 import "std/hex" as hex
 import "runtime/hv_types" as hvt
 import "runtime/hv_crypto" as cry
@@ -547,4 +548,268 @@ def test_verifier_and_note_hv_hardening() -> Void
 
   nbytes[180] = 1
   t.assert(ver.verify_note_hv(nbytes.as_slice, img.as_slice) != hvt.VerifyErr.ok, "non-zero NoteHv reserved_tail rejected")
+end
+
+def push_u32_be(out: Array[U8], v: U32) -> Void
+  out.push(((v >> 24) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push((v & 0xFF).to_u8)
+end
+
+def push_u32_le(out: Array[U8], v: U32) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_u64_le(out: Array[U8], v: U64) -> Void
+  push_u32_le(out, (v & 0xFFFFFFFF).to_u32)
+  push_u32_le(out, ((v >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def make_ar_bytes(name_field: String, size_field: String, trailer0: U8, trailer1: U8, body: Array[U8]) -> Array[U8]
+  out = Array[U8].new()
+  magic = "!<arch>\n"
+  mi: Usize = 0
+  while mi < magic.len
+    out.push(magic[mi])
+    mi += 1
+  end
+  i: Usize = 0
+  while i < 16
+    if i < name_field.len
+      out.push(name_field[i])
+    else
+      out.push(32)
+    end
+    i += 1
+  end
+  i = 0
+  while i < 32
+    out.push(48)
+    i += 1
+  end
+  i = 0
+  while i < 10
+    if i < size_field.len
+      out.push(size_field[i])
+    else
+      out.push(32)
+    end
+    i += 1
+  end
+  out.push(trailer0)
+  out.push(trailer1)
+  bi: Usize = 0
+  while bi < body.len
+    out.push(body[bi])
+    bi += 1
+  end
+  out
+end
+
+def make_thin_macho64(with_init_ctor: Bool) -> Array[U8]
+  out = Array[U8].new()
+  # mach_header_64 (32B)
+  push_u32_le(out, 0xFEEDFACF) # magic
+  push_u32_le(out, 0x0100000C) # cputype arm64
+  push_u32_le(out, 0)          # cpusubtype
+  push_u32_le(out, 1)          # MH_OBJECT
+  if with_init_ctor
+    push_u32_le(out, 1)        # ncmds
+    push_u32_le(out, 152)      # sizeofcmds = 72 + 80
+  else
+    push_u32_le(out, 0)
+    push_u32_le(out, 0)
+  end
+  push_u32_le(out, 0)          # flags
+  push_u32_le(out, 0)          # reserved
+  if with_init_ctor
+    # segment_command_64 (72B)
+    push_u32_le(out, 0x19)     # LC_SEGMENT_64
+    push_u32_le(out, 152)      # cmdsize
+    k: Usize = 0
+    while k < 16
+      out.push(0)
+      k += 1
+    end
+    push_u64_le(out, 0)        # vmaddr
+    push_u64_le(out, 8)        # vmsize
+    push_u64_le(out, 184)      # fileoff
+    push_u64_le(out, 8)        # filesize
+    push_u32_le(out, 0)        # maxprot
+    push_u32_le(out, 0)        # initprot
+    push_u32_le(out, 1)        # nsects
+    push_u32_le(out, 0)        # flags
+    # section_64 (80B)
+    sname = "__mod_init_func"
+    k = 0
+    while k < 16
+      if k < sname.len
+        out.push(sname[k])
+      else
+        out.push(0)
+      end
+      k += 1
+    end
+    k = 0
+    while k < 16
+      out.push(0)
+      k += 1
+    end
+    push_u64_le(out, 0)        # addr
+    push_u64_le(out, 8)        # size > 0
+    push_u32_le(out, 184)      # offset
+    push_u32_le(out, 3)        # align
+    push_u32_le(out, 0)        # reloff
+    push_u32_le(out, 0)        # nreloc
+    push_u32_le(out, 9)        # S_MOD_INIT_FUNC_POINTERS
+    push_u32_le(out, 0)
+    push_u32_le(out, 0)
+    push_u32_le(out, 0)
+  end
+  out
+end
+
+def test_ctor_archive_pt_dynamic_and_fat_macho_regressions() -> Void
+  tmp_ar = "/tmp/hv_ar_reg_test.a"
+  empty_body = Array[U8].new()
+
+  # 1. Corrupt ar trailer must fail closed ("unverified-link-input")
+  bad_tr = make_ar_bytes("foo.o/", "0", 65, 66, empty_body)
+  t.assert(fs.write_bytes(tmp_ar, bad_tr.as_slice), "write bad trailer ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "corrupt ar trailer fails closed")
+
+  # 2. Invalid/negative ar decimal size must fail closed
+  bad_sz = make_ar_bytes("foo.o/", "-5", 96, 10, empty_body)
+  t.assert(fs.write_bytes(tmp_ar, bad_sz.as_slice), "write bad size ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "invalid ar size fails closed")
+
+  # 3. Truncated ar member size exceeding buffer must fail closed
+  trunc_ar = make_ar_bytes("foo.o/", "999", 96, 10, empty_body)
+  t.assert(fs.write_bytes(tmp_ar, trunc_ar.as_slice), "write truncated ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "truncated ar member fails closed")
+
+  # 4. Malformed BSD #1/<len> (0 or >= obj_len) must fail closed
+  b24 = Array[U8].new()
+  k: Usize = 0
+  while k < 24
+    b24.push(0)
+    k += 1
+  end
+  bad_bsd0 = make_ar_bytes("#1/0", "24", 96, 10, b24)
+  t.assert(fs.write_bytes(tmp_ar, bad_bsd0.as_slice), "write bad bsd0 ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "malformed BSD #1/0 fails closed")
+
+  bad_bsd_big = make_ar_bytes("#1/99", "24", 96, 10, b24)
+  t.assert(fs.write_bytes(tmp_ar, bad_bsd_big.as_slice), "write bad bsd_big ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "malformed BSD #1/99 fails closed")
+
+  # 5. Truncated trailing header bytes after !<arch>\n must fail closed
+  short_hdr = Array[U8].new()
+  short_hdr.push(33)
+  short_hdr.push(60)
+  short_hdr.push(97)
+  short_hdr.push(114)
+  short_hdr.push(99)
+  short_hdr.push(104)
+  short_hdr.push(62)
+  short_hdr.push(10)
+  short_hdr.push(65)
+  t.assert(fs.write_bytes(tmp_ar, short_hdr.as_slice), "write short hdr ar")
+  t.assert_eq(bcg.find_obj_or_archive_init_ctor(tmp_ar), "unverified-link-input", "truncated trailing ar header fails closed")
+  _ = fs.remove(tmp_ar)
+
+  # 6. ELF64 PT_DYNAMIC DT_INIT_ARRAY with DT_INIT_ARRAYSZ == 0 must not false-positive
+  elf_z = Array[U8].new()
+  k = 0
+  while k < 192
+    elf_z.push(0)
+    k += 1
+  end
+  elf_z[0] = 0x7F
+  elf_z[1] = 69
+  elf_z[2] = 76
+  elf_z[3] = 70
+  elf_z[4] = 2
+  elf_z[5] = 1
+  # e_phoff=64, e_phentsize=56, e_phnum=1
+  elf_z[32] = 64
+  elf_z[54] = 56
+  elf_z[56] = 1
+  # PT_DYNAMIC (2) at off=120, sz=64
+  elf_z[64] = 2
+  elf_z[72] = 120
+  elf_z[96] = 64
+  # Entry 0: DT_INIT_ARRAY (25) = 0x1000
+  elf_z[120] = 25
+  elf_z[129] = 0x10
+  # Entry 1: DT_INIT_ARRAYSZ (27) = 0
+  elf_z[136] = 27
+  elf_z[144] = 0
+  # Entry 2: DT_PREINIT_ARRAY (32) = 0x2000
+  elf_z[152] = 32
+  elf_z[161] = 0x20
+  # Entry 3: DT_PREINIT_ARRAYSZ (33) = 0
+  elf_z[168] = 33
+  elf_z[176] = 0
+  t.assert_eq(bcg.find_obj_init_ctor_any(elf_z.as_slice), "", "zero-sized DT_INIT_ARRAY and DT_PREINIT_ARRAY allowed")
+
+  # DT_INIT_ARRAY non-zero without DT_INIT_ARRAYSZ entry must still fail closed
+  elf_z[136] = 0
+  t.assert_eq(bcg.find_obj_init_ctor_any(elf_z.as_slice), "DT_INIT_ARRAY", "DT_INIT_ARRAY missing ARRAYSZ rejected")
+
+  # 7. Fat/universal Mach-O (0xCAFEBABE): clean slice passes, ctor slice rejected, nfat==0 fails closed
+  m_clean = make_thin_macho64(false)
+  m_ctor = make_thin_macho64(true)
+  fat_clean = Array[U8].new()
+  push_u32_be(fat_clean, 0xCAFEBABE)
+  push_u32_be(fat_clean, 1)
+  push_u32_be(fat_clean, 0x0100000C)
+  push_u32_be(fat_clean, 0)
+  push_u32_be(fat_clean, 32)
+  push_u32_be(fat_clean, m_clean.len.to_u32)
+  push_u32_be(fat_clean, 0)
+  while fat_clean.len < 32
+    fat_clean.push(0)
+  end
+  k = 0
+  while k < m_clean.len
+    fat_clean.push(m_clean[k])
+    k += 1
+  end
+  t.assert_eq(bcg.find_obj_init_ctor_any(fat_clean.as_slice), "", "clean fat Mach-O allowed")
+
+  fat_ctor = Array[U8].new()
+  push_u32_be(fat_ctor, 0xCAFEBABE)
+  push_u32_be(fat_ctor, 2)
+  push_u32_be(fat_ctor, 0x0100000C)
+  push_u32_be(fat_ctor, 0)
+  push_u32_be(fat_ctor, 48)
+  push_u32_be(fat_ctor, m_clean.len.to_u32)
+  push_u32_be(fat_ctor, 0)
+  push_u32_be(fat_ctor, 0x01000007)
+  push_u32_be(fat_ctor, 0)
+  off2 = 48 + m_clean.len
+  push_u32_be(fat_ctor, off2.to_u32)
+  push_u32_be(fat_ctor, m_ctor.len.to_u32)
+  push_u32_be(fat_ctor, 0)
+  k = 0
+  while k < m_clean.len
+    fat_ctor.push(m_clean[k])
+    k += 1
+  end
+  k = 0
+  while k < m_ctor.len
+    fat_ctor.push(m_ctor[k])
+    k += 1
+  end
+  t.assert_eq(bcg.find_obj_init_ctor_any(fat_ctor.as_slice), "__mod_init_func", "fat Mach-O ctor slice detected")
+
+  fat_empty = Array[U8].new()
+  push_u32_be(fat_empty, 0xCAFEBABE)
+  push_u32_be(fat_empty, 0)
+  t.assert_eq(bcg.find_obj_init_ctor_any(fat_empty.as_slice), "unverified-link-input", "empty fat Mach-O fails closed")
 end

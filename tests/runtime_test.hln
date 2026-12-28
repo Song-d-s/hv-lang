@@ -68,3 +68,17 @@ def test_service_guard_hvbc_and_dca() -> Void
   a5 = vm.dispatch_event(fres.hvbc_bytes.as_slice, &layout, hvt.EventKind.intent_violation, &ev5)
   t.assert_eq(a5.kind.to_u8, hvt.ActionKind.abort.to_u8, "intent violation aborts")
 end
+
+def test_cbit_for_ipc_op_mapping() -> Void
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.fs_read.to_u16), hvt.cap_bit(hvt.Cap.fs_read), "fs_read cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.fs_stat.to_u16), hvt.cap_bit(hvt.Cap.fs_read), "fs_stat cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.fs_list_dir.to_u16), hvt.cap_bit(hvt.Cap.fs_read), "fs_list_dir cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.fs_write.to_u16), hvt.cap_bit(hvt.Cap.fs_write), "fs_write cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.fs_delete.to_u16), hvt.cap_bit(hvt.Cap.fs_delete), "fs_delete cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.net_send.to_u16), hvt.cap_bit(hvt.Cap.net_dial), "net_send cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.net_listen.to_u16), hvt.cap_bit(hvt.Cap.net_listen), "net_listen cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.env_get.to_u16), hvt.cap_bit(hvt.Cap.env_read), "env_get cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.crypto_seal.to_u16), hvt.cap_bit(hvt.Cap.crypto_sign), "crypto_seal cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.process_spawn.to_u16), hvt.cap_bit(hvt.Cap.process_spawn), "process_spawn cap bit")
+  t.assert_eq(brk.cbit_for_ipc_op(brk.IpcOp.enter_intent.to_u16), 0, "enter_intent has no single cap bit")
+end

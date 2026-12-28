@@ -249,13 +249,6 @@ class FlowChecker
       end
       ai += 1
     end
-    mi: Usize = 0
-    while mi < @imported_hlv.len
-      if @imported_hlv[mi].alias == alias_p
-        return @imported_hlv[mi]
-      end
-      mi += 1
-    end
     nil
   end
 
@@ -642,31 +635,56 @@ class FlowChecker
     mod_path == "std/hv" or mod_path == "std/hv_sandbox" or mod_path == "std/hv_host"
   end
 
+  def normalize_rel_path(path: String) -> String
+    p = path
+    while p.len >= 2 and p[0] == 46 and p[1] == 47
+      p = p.slice(2, p.len).to_string
+    end
+    out = Array[U8].new()
+    prev_slash = false
+    i: Usize = 0
+    while i < p.len
+      b = p[i]
+      if b == 47
+        if !prev_slash
+          out.push(b)
+        end
+        prev_slash = true
+      else
+        out.push(b)
+        prev_slash = false
+      end
+      i += 1
+    end
+    out.as_slice.to_string
+  end
+
   def is_hv_own_stdlib_file(mod_path: String, resolved_file: String) -> Bool
     if !self.is_hv_own_stdlib(mod_path)
       return false
     end
+    norm = self.normalize_rel_path(resolved_file)
     # Only skip HV's own stdlib when resolved from HV's runtime root (not shadowed by a user -I file).
     hv_e = env.get("HV_HOME")
-    if hv_e != nil and hv_e.len > 0 and resolved_file == "#{hv_e}/#{mod_path}.hln"
+    if hv_e != nil and hv_e.len > 0 and norm == self.normalize_rel_path("#{hv_e}/#{mod_path}.hln")
       return true
     end
-    if resolved_file == "#{mod_path}.hln" and fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
+    if norm == "#{mod_path}.hln" and fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
       return true
     end
     exe = proc.exe_path()
     if exe.len > 0
       p1 = fpath.dirname(fpath.dirname(exe))
-      if resolved_file == "#{p1}/share/hv-lang/#{mod_path}.hln" or resolved_file == "#{p1}/#{mod_path}.hln"
+      if norm == self.normalize_rel_path("#{p1}/share/hv-lang/#{mod_path}.hln") or norm == self.normalize_rel_path("#{p1}/#{mod_path}.hln")
         return true
       end
       p2 = fpath.dirname(p1)
-      if resolved_file == "#{p2}/#{mod_path}.hln"
+      if norm == self.normalize_rel_path("#{p2}/#{mod_path}.hln")
         return true
       end
     end
     home_e = env.get("HOME")
-    if home_e != nil and home_e.len > 0 and resolved_file == "#{home_e}/.local/share/hv-lang/#{mod_path}.hln"
+    if home_e != nil and home_e.len > 0 and norm == self.normalize_rel_path("#{home_e}/.local/share/hv-lang/#{mod_path}.hln")
       return true
     end
     false

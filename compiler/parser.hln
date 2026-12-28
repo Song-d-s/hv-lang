@@ -25,9 +25,11 @@ class HvParam
   base_type: String
   origin: hvt.Origin
   has_origin: Bool
+  is_field_param: Bool
   line: I64
 
   def initialize(@name: String, @base_type: String, @origin: hvt.Origin, @has_origin: Bool, @line: I64)
+    @is_field_param = false
   end
 end
 
@@ -316,6 +318,12 @@ class HvFuncDecl
   is_sanitizer: Bool
   is_nogc: Bool
   is_mut_method: Bool
+  is_priv: Bool
+  has_explicit_ret: Bool
+  has_method_span: Bool
+  owner_pass_idx: Usize
+  decl_rel_start: Usize
+  decl_rel_end: Usize
   has_max_branch: Bool
   max_branch_bits: U16
   has_max_residual: Bool
@@ -338,6 +346,12 @@ class HvFuncDecl
     @is_sanitizer = false
     @is_nogc = false
     @is_mut_method = false
+    @is_priv = false
+    @has_explicit_ret = false
+    @has_method_span = false
+    @owner_pass_idx = 0
+    @decl_rel_start = 0
+    @decl_rel_end = 0
     @has_max_branch = false
     @max_branch_bits = 0
     @has_max_residual = false
@@ -694,7 +708,9 @@ class HvParser
       if self.cur().kind == lex.TokKind.rparen
         break
       end
+      is_fp = false
       if self.cur().lexeme == "@"
+        is_fp = true
         _ = self.advance()
       end
       pt = self.advance()
@@ -702,7 +718,9 @@ class HvParser
       orig = hvt.Origin.trusted
       has_o = false
       ty = self.parse_type_with_origin(&orig, &has_o)
-      params.push(HvParam.new(pt.lexeme, ty, orig, has_o, pt.line))
+      hp = HvParam.new(pt.lexeme, ty, orig, has_o, pt.line)
+      hp.is_field_param = is_fp
+      params.push(hp)
       self.skip_nl()
       if self.cur().kind == lex.TokKind.comma
         _ = self.advance()
@@ -1983,7 +2001,9 @@ class HvParser
     ret_ty = "Void"
     ret_orig = hvt.Origin.trusted
     ret_has_o = false
+    has_exp_ret = false
     if self.cur().kind == lex.TokKind.arrow
+      has_exp_ret = true
       _ = self.advance()
       ret_ty = self.parse_type_with_origin(&ret_orig, &ret_has_o)
     end
@@ -1991,6 +2011,7 @@ class HvParser
 
     fn_decl = HvFuncDecl.new(nt.lexeme, ret_ty, ret_orig, ln)
     fn_decl.is_mut_method = is_mut
+    fn_decl.has_explicit_ret = has_exp_ret
     fn_decl.params = params
     ai: Usize = 0
     while ai < attrs.len
@@ -2073,6 +2094,7 @@ class HvParser
       end
     end
     block_end_pos = @pos
+    pass_idx = @prog.passthroughs.len
     @prog.passthroughs.push(@src.slice(start_byte, end_byte).to_string)
 
     # Flow-check any `def` / `mut def` methods inside `struct` / `class` definitions.
@@ -2092,12 +2114,15 @@ class HvParser
         if self.cur().lexeme == "end"
           break
         end
+        m_start_byte = self.cur().start_pos
         m_attrs = self.parse_attrs()
         self.skip_nl()
         if @pos + 1 >= block_end_pos or self.cur().lexeme == "end"
           break
         end
+        m_priv = false
         if self.cur().lexeme == "priv"
+          m_priv = true
           _ = self.advance()
         end
         is_m = false
@@ -2109,7 +2134,19 @@ class HvParser
           prev_mlen = @prog.method_funcs.len
           self.parse_func_decl_into(m_attrs, is_m, @prog.method_funcs)
           if @prog.method_funcs.len > prev_mlen
-            @prog.method_funcs[@prog.method_funcs.len - 1].owner_type = type_name
+            mf = @prog.method_funcs[@prog.method_funcs.len - 1]
+            mf.owner_type = type_name
+            mf.is_priv = m_priv
+            m_end_byte = m_start_byte
+            if @pos > 0 and @pos <= @toks.len
+              m_end_byte = @toks[@pos - 1].end_pos
+            end
+            if m_start_byte >= start_byte and m_end_byte >= m_start_byte and m_end_byte <= end_byte
+              mf.has_method_span = true
+              mf.owner_pass_idx = pass_idx
+              mf.decl_rel_start = m_start_byte - start_byte
+              mf.decl_rel_end = m_end_byte - start_byte
+            end
           end
         else
           while @pos + 1 < block_end_pos and self.cur().kind != lex.TokKind.newline and self.cur().kind != lex.TokKind.eof
