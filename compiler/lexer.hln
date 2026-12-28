@@ -39,6 +39,7 @@ enum TokKind
   minus_eq
   star_eq
   slash_eq
+  percent_eq
   pipe_eq
   amp_eq
   caret_eq
@@ -107,14 +108,63 @@ def lex_source(src: String) -> Array[Tok]
         col += 1
       end
     elsif c == 34
-      # String literal "..."
+      # String literal "..." (tracks #{...} interpolation nesting so nested quotes stay inside one token)
       st = i
+      sline = line
       scol = col
       i += 1
       col += 1
       buf = Array[U8].new()
-      while i < n and p[i] != 34
-        if p[i] == 92 and i + 1 < n
+      interp_depth: I64 = 0
+      inner_str = false
+      while i < n
+        if interp_depth == 0 and p[i] == 34
+          break
+        end
+        if interp_depth > 0
+          if inner_str
+            if p[i] == 92 and i + 1 < n
+              buf.push(p[i])
+              buf.push(p[i + 1])
+              i += 2
+              col += 2
+            else
+              if p[i] == 34
+                inner_str = false
+              end
+              buf.push(p[i])
+              if p[i] == 10
+                line += 1
+                col = 1
+              else
+                col += 1
+              end
+              i += 1
+            end
+          else
+            if p[i] == 34
+              inner_str = true
+            elsif p[i] == 123
+              interp_depth += 1
+            elsif p[i] == 125
+              interp_depth -= 1
+            end
+            buf.push(p[i])
+            if p[i] == 10
+              line += 1
+              col = 1
+            else
+              col += 1
+            end
+            i += 1
+          end
+        elsif p[i] == 35 and i + 1 < n and p[i + 1] == 123
+          interp_depth = 1
+          buf.push(p[i])
+          buf.push(p[i + 1])
+          i += 2
+          col += 2
+        elsif p[i] == 92 and i + 1 < n
           nx = p[i + 1]
           if nx == 110
             buf.push(10)
@@ -126,6 +176,8 @@ def lex_source(src: String) -> Array[Tok]
             buf.push(34)
           elsif nx == 92
             buf.push(92)
+          elsif nx == 48
+            buf.push(0)
           else
             buf.push(nx)
           end
@@ -147,7 +199,7 @@ def lex_source(src: String) -> Array[Tok]
         col += 1
       end
       val = buf.as_slice.to_string
-      toks.push(Tok.new(TokKind.string_lit, val, line, scol, st, i))
+      toks.push(Tok.new(TokKind.string_lit, val, sline, scol, st, i))
     elsif c == 39
       # Char literal '...'
       st = i
@@ -269,6 +321,10 @@ def lex_source(src: String) -> Array[Tok]
       col += 2
     elsif c == 47 and i + 1 < n and p[i + 1] == 61
       toks.push(Tok.new(TokKind.slash_eq, "/=", line, col, i, i + 2))
+      i += 2
+      col += 2
+    elsif c == 37 and i + 1 < n and p[i + 1] == 61
+      toks.push(Tok.new(TokKind.percent_eq, "%=", line, col, i, i + 2))
       i += 2
       col += 2
     elsif c == 124 and i + 1 < n and p[i + 1] == 61

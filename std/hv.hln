@@ -1507,6 +1507,7 @@ def host_send(msg_type: U32, data: Slice[U8]) -> result.Result[hvt.Unit, hvt.HvE
   req.op = brk.IpcOp.host_send.to_u16
   req.data_len = data.len.to_u32
   req.aux0 = msg_type.to_u64
+  apply_dynamic_flow(&req)
   resp = brk.IpcResp.zero()
   if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
     return result.Result[hvt.Unit, hvt.HvErr].err(hvt.HvErr.ipc_error)
@@ -1526,6 +1527,7 @@ def host_recv(out_msg_type: Ptr[U32]) -> result.Result[Array[U8], hvt.HvErr]
   shm = brk.hv_os_shm_ptr()
   req = brk.IpcReq.zero()
   req.op = brk.IpcOp.host_recv.to_u16
+  apply_dynamic_flow(&req)
   resp = brk.IpcResp.zero()
   if brk.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[brk.IpcReq]().to_u32) != 0
     return result.Result[Array[U8], hvt.HvErr].err(hvt.HvErr.ipc_error)

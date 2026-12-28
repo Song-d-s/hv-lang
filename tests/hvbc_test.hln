@@ -407,4 +407,144 @@ def test_macho_and_coff_init_ctor_scanners() -> Void
   t.assert_eq(bcg.find_obj_init_ctor_any(coff.as_slice), ".CRT$XCU", "COFF .CRT$XCU detected")
   coff[36] = 0
   t.assert_eq(bcg.find_obj_init_ctor_any(coff.as_slice), "", "zero-size COFF .CRT$XCU ignored")
+
+  # C1: Mach-O __mod_term_func (section type 10) and COFF .CRT$XIU
+  macho_term = Array[U8].new()
+  i = 0
+  while i < 32 + 72 + 80
+    macho_term.push(0)
+    i += 1
+  end
+  macho_term[0] = 0xCF
+  macho_term[1] = 0xFA
+  macho_term[2] = 0xED
+  macho_term[3] = 0xFE
+  macho_term[16] = 1
+  macho_term[20] = 152
+  macho_term[32] = 0x19
+  macho_term[36] = 152
+  macho_term[96] = 1
+  # Section_64 at 104: size=8 at +40 (144), flags=10 (S_MOD_TERM_FUNC_POINTERS) at +64 (168)
+  macho_term[144] = 8
+  macho_term[168] = 10
+  t.assert_eq(bcg.find_obj_init_ctor_any(macho_term.as_slice), "__mod_term_func", "Mach-O __mod_term_func (flags=10) detected")
+
+  coff_xi = Array[U8].new()
+  i = 0
+  while i < 20 + 40
+    coff_xi.push(0)
+    i += 1
+  end
+  coff_xi[0] = 0x64
+  coff_xi[1] = 0x86
+  coff_xi[2] = 1
+  xname = ".CRT$XIU"
+  xp = xname.cstr
+  j = 0
+  while j < xname.len
+    coff_xi[20 + j] = xp[j]
+    j += 1
+  end
+  coff_xi[36] = 8
+  t.assert_eq(bcg.find_obj_init_ctor_any(coff_xi.as_slice), ".CRT$XIU", "COFF .CRT$XIU detected")
+
+  # C1: Stripped ELF64 shared object with PT_DYNAMIC containing DT_INIT_ARRAY (tag=25)
+  elf_dyn = Array[U8].new()
+  i = 0
+  while i < 64 + 56 + 32
+    elf_dyn.push(0)
+    i += 1
+  end
+  elf_dyn[0] = 0x7F
+  elf_dyn[1] = 69
+  elf_dyn[2] = 76
+  elf_dyn[3] = 70
+  elf_dyn[4] = 2 # ELFCLASS64
+  elf_dyn[5] = 1 # ELFDATA2LSB
+  # e_phoff = 64 at +32, e_phentsize = 56 at +54, e_phnum = 1 at +56
+  elf_dyn[32] = 64
+  elf_dyn[54] = 56
+  elf_dyn[56] = 1
+  # PT_DYNAMIC (p_type=2) at 64: p_offset=120 at +8 (72), p_filesz=32 at +32 (96)
+  elf_dyn[64] = 2
+  elf_dyn[72] = 120
+  elf_dyn[96] = 32
+  # Dynamic entry 0 at 120: d_tag = DT_INIT_ARRAY (25), d_val = 0x1000
+  elf_dyn[120] = 25
+  elf_dyn[128] = 0x00
+  elf_dyn[129] = 0x10
+  t.assert_eq(bcg.find_obj_init_ctor_any(elf_dyn.as_slice), "DT_INIT_ARRAY", "stripped ELF64 PT_DYNAMIC DT_INIT_ARRAY detected")
+end
+
+def test_verifier_and_note_hv_hardening() -> Void
+  # H5: verify_image must reject trailing unhashed bytes and invalid IntentDesc/DcaEdge/HandlerEntry fields.
+  b = bcg.HvbcBuilder.new(1)
+  desc = hvt.IntentDesc.zero()
+  desc.intent_id = 1
+  desc.caps_mask = hvt.cap_bit(hvt.Cap.fs_read)
+  desc.label_off = b.add_string("t")
+  desc.prefix_off = 0xFFFFFFFF
+  desc.net_allow_off = 0xFFFFFFFF
+  b.add_intent(desc)
+  edge = hvt.DcaEdge.zero()
+  edge.intent_id = 1
+  edge.state_current = 0
+  edge.call_site_id = 1
+  edge.cap_kind = hvt.Cap.fs_read.to_u16
+  edge.state_next = 1
+  b.add_edge(edge)
+  pc0 = b.current_pc()
+  _ = b.emit(hvt.encode_rrr(hvt.HvbcOp.ret_action, hvt.ActionKind.allow.to_u8, 0, 0))
+  b.add_handler(hvt.EventKind.pre_commit, pc0, b.current_pc())
+  img = b.finalize()
+  layout = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(img.as_slice, &layout).to_u16, hvt.VerifyErr.ok.to_u16, "baseline HVBC verifies")
+
+  # Append 1 trailing unhashed byte -> must fail!
+  img_trail = Array[U8].new()
+  k: Usize = 0
+  while k < img.len
+    img_trail.push(img[k])
+    k += 1
+  end
+  img_trail.push(0xAA)
+  t.assert(ver.verify_image(img_trail.as_slice, &layout) != hvt.VerifyErr.ok, "trailing unhashed bytes rejected")
+
+  # Invalid IntentDesc.mode (2) with recomputed hash -> must fail!
+  b_bad_mode = bcg.HvbcBuilder.new(1)
+  d_bad = desc
+  d_bad.mode = 2
+  d_bad.label_off = b_bad_mode.add_string("t")
+  b_bad_mode.add_intent(d_bad)
+  img_bm = b_bad_mode.finalize()
+  t.assert(ver.verify_image(img_bm.as_slice, &layout) != hvt.VerifyErr.ok, "invalid IntentDesc.mode rejected")
+
+  # Invalid DcaEdge.cap_kind (0) with recomputed hash -> must fail!
+  b_bad_cap = bcg.HvbcBuilder.new(1)
+  d_ok = desc
+  d_ok.label_off = b_bad_cap.add_string("t")
+  b_bad_cap.add_intent(d_ok)
+  e_bad = edge
+  e_bad.cap_kind = 0
+  b_bad_cap.add_edge(e_bad)
+  img_bc = b_bad_cap.finalize()
+  t.assert(ver.verify_image(img_bc.as_slice, &layout) != hvt.VerifyErr.ok, "invalid DcaEdge.cap_kind rejected")
+
+  # H5: verify_note_hv must reject len != 192 and non-zero reserved_tail [176..192).
+  nsrc = "def main() -> I32\n  0\nend\n"
+  nbytes = bcg.build_note_hv(nsrc.slice(0, nsrc.len), img.as_slice, 1, 0, false)
+  t.assert_eq(nbytes.len, 192, "NoteHv is 192 bytes")
+  t.assert_eq(ver.verify_note_hv(nbytes.as_slice, img.as_slice).to_u16, hvt.VerifyErr.ok.to_u16, "clean NoteHv verifies")
+
+  nbytes_extra = Array[U8].new()
+  k = 0
+  while k < nbytes.len
+    nbytes_extra.push(nbytes[k])
+    k += 1
+  end
+  nbytes_extra.push(0)
+  t.assert(ver.verify_note_hv(nbytes_extra.as_slice, img.as_slice) != hvt.VerifyErr.ok, "oversized NoteHv (193B) rejected")
+
+  nbytes[180] = 1
+  t.assert(ver.verify_note_hv(nbytes.as_slice, img.as_slice) != hvt.VerifyErr.ok, "non-zero NoteHv reserved_tail rejected")
 end

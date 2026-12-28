@@ -264,6 +264,10 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
   if err != hvt.VerifyErr.ok
     return err
   end
+  # Reject trailing unhashed bytes appended past the verified HVBC payload.
+  if out_layout.total_len != img.len
+    return hvt.VerifyErr.table_oob
+  end
 
   # Verify BLAKE3 integrity prefix over payload bytes [32..total_len).
   payload = img.slice(32, out_layout.total_len)
@@ -272,10 +276,15 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
     return hvt.VerifyErr.bad_hash
   end
 
-  # Validate intent table string offsets.
+  # Validate intent table enums and string offsets.
   i: Usize = 0
   while i < out_layout.intent_count.to_usize
     base = out_layout.intent_off + i * 32
+    mode_b = img[base + 18]
+    auth_b = img[base + 19]
+    if mode_b > hvt.EffectMode.staged.to_u8 or auth_b > hvt.CausalAuth.live_human.to_u8
+      return hvt.VerifyErr.table_oob
+    end
     label_off = binary.get_u32_le(img, base + 20).to_usize
     prefix_off = binary.get_u32_le(img, base + 24).to_usize
     net_off = binary.get_u32_le(img, base + 28).to_usize
@@ -291,12 +300,29 @@ def verify_image(img: Slice[U8], out_layout: Ptr[HvbcLayout]) -> hvt.VerifyErr
     i += 1
   end
 
-  # Validate every meta handler DAG.
+  # Validate DCA edge cap_kind range.
+  di: Usize = 0
+  while di < out_layout.header.dca_count.to_usize
+    dbase = out_layout.dca_off + di * 16
+    ck = binary.get_u16_le(img, dbase + 8)
+    if ck < hvt.Cap.fs_read.to_u16 or ck > hvt.Cap.env_read.to_u16
+      return hvt.VerifyErr.table_oob
+    end
+    di += 1
+  end
+
+  # Validate every meta handler entry and DAG.
   h: Usize = 0
   while h < out_layout.header.handler_count.to_usize
     hbase = out_layout.handler_off + h * 16
+    ek = binary.get_u16_le(img, hbase)
+    hrsv = binary.get_u16_le(img, hbase + 2)
     pc_start = binary.get_u32_le(img, hbase + 4)
     pc_end = binary.get_u32_le(img, hbase + 8)
+    hrsv2 = binary.get_u32_le(img, hbase + 12)
+    if ek < hvt.EventKind.ipc_burst.to_u16 or ek > hvt.EventKind.pre_commit.to_u16 or hrsv != 0 or hrsv2 != 0
+      return hvt.VerifyErr.bad_handler_range
+    end
     herr = verify_handler_dag(img, out_layout, pc_start, pc_end)
     if herr != hvt.VerifyErr.ok
       return herr
@@ -312,6 +338,9 @@ end
 def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
   if note.len < 192
     return hvt.VerifyErr.too_small
+  end
+  if note.len != 192
+    return hvt.VerifyErr.table_oob
   end
   if note[0] != 72 or note[1] != 86 or note[2] != 78 or note[3] != 84
     return hvt.VerifyErr.bad_magic
@@ -334,6 +363,14 @@ def verify_note_hv(note: Slice[U8], hvbc: Slice[U8]) -> hvt.VerifyErr
   rsv = binary.get_u32_le(note, 12)
   if pflags > 1 or ffi_p > 1 or rsv != 0 or att > 1
     return hvt.VerifyErr.bad_hash
+  end
+  # Reserved tail [176..192) must be zeroed.
+  ti: Usize = 176
+  while ti < 192
+    if note[ti] != 0
+      return hvt.VerifyErr.bad_hash
+    end
+    ti += 1
   end
   if att == 1
     pubkey = note.slice(80, 112)

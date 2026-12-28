@@ -524,3 +524,119 @@ def test_caps_host_call_limit_snapshot_and_reset() -> Void
     end
   end
 end
+
+def test_guest_vm_hardening_regressions() -> Void
+  iso = sbx.SandboxIsolate.new(4096)
+
+  # H4a: backward jmp under untrusted cur_pc_origin must charge cur_pc_q8 = 0xFFFF and trap at host_call.
+  # pc0: load_u16 r1, 1
+  # pc1: taint_widen r1, 3
+  # pc2: load_u16 r2, 0        (loop guard: 0 -> exit after 1 backward jmp)
+  # pc3: jnz r1, 2             (pc3 -> pc5, sets cur_pc_origin=ai_output, cur_pc_q8=256)
+  # pc4: halt r1               (not reached)
+  # pc5: jnz r2, 3             (1st iter r2==0 fallthrough; 2nd iter r2==1 -> pc8)
+  # pc6: load_u16 r2, 1
+  # pc7: jmp -2                (backward jmp to pc5 while cur_pc_origin==ai_output -> charges cur_pc_q8=0xFFFF!)
+  # pc8: host_call r0, fs_read (traps branch_budget_exceeded because cur_pc_q8=0xFFFF > 1024)
+  # pc9: halt r0
+  src_back = join_lines([
+    ".pages 1",
+    "const p \"/a\"",
+    "load_u16 r1, 1",
+    "taint_widen r1, 3",
+    "load_u16 r2, 0",
+    "jnz r1, 2",
+    "halt r1",
+    "jnz r2, 3",
+    "load_u16 r2, 1",
+    "jmp -2",
+    "load_u16 r1, 0",
+    "load_u16 r10, p",
+    "load_u16 r2, p.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 64",
+    "load_u16 r4, 8",
+    "host_call r0, fs_read",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_back)
+  when .err(mb)
+    t.assert(false, "asm back jmp: #{mb}")
+  when .ok(img_b)
+    pol_b = sbx.default_policy()
+    pol_b.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    pol_b.max_branch_q8 = 1024
+    _ = iso.load(img_b.as_slice, pol_b)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "H4a: untrusted backward jmp trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.branch_budget_exceeded.to_u16, "H4a: trap is branch_budget_exceeded")
+  end
+
+  # H4b: HostCap.process_spawn reads arg1 payload provenance and rejects embedded NUL in arg1.
+  src_sp = join_lines([
+    ".pages 1",
+    "const cmd \"/bin/echo\"",
+    "load_u16 r1, 0",
+    "load_u16 r10, cmd",
+    "load_u16 r2, cmd.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r3, 64",
+    "load_u16 r4, 3",
+    "host_call r0, process_spawn",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_sp)
+  when .err(ms)
+    t.assert(false, "asm spawn: #{ms}")
+  when .ok(img_sp)
+    pol_sp = sbx.default_policy()
+    pol_sp.allowed_caps = sbx.cap_bit(gvm.HostCap.process_spawn)
+    pol_sp.max_path_origin = hvt.Origin.trusted
+    _ = iso.load(img_sp.as_slice, pol_sp)
+    _ = iso.seed_str(64, "hi!", hvt.Origin.ai_output, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "H4b: process_spawn yields")
+    t.assert_eq(iso.pending_origin().to_u8, hvt.Origin.ai_output.to_u8, "H4b: process_spawn arg1 taint propagated into pending_origin")
+
+    # Embedded NUL in process_spawn arg1 must trap with provenance_violation.
+    iso.reset()
+    nul_arr = Array[U8].new()
+    nul_arr.push(65)
+    nul_arr.push(0)
+    nul_arr.push(66)
+    _ = iso.seed_bytes(64, nul_arr.as_slice, hvt.Origin.trusted, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.trapped.to_u8, "H4b: NUL in process_spawn arg1 trapped")
+    t.assert_eq(iso.trap().to_u16, gvm.VmTrap.provenance_violation.to_u16, "H4b: trap is provenance_violation")
+  end
+
+  # H4c: vm_resume_bytes / vm_resume_ok preserves pending.joined_tag pc_q8.
+  src_res = join_lines([
+    ".pages 1",
+    "const fp \"/tmp/f\"",
+    "load_u16 r1, 0",
+    "load_u16 r10, fp",
+    "load_u16 r2, fp.len",
+    "const_copy r1, r10, r2",
+    "load_u16 r6, 1",
+    "taint_widen r6, 3",
+    "jnz r6, 1",
+    "load_u16 r3, 64",
+    "load_u16 r4, 16",
+    "host_call r0, fs_read",
+    "halt r0"
+  ])
+  match sbx.assemble_hvsm(src_res)
+  when .err(mr)
+    t.assert(false, "asm resume pc: #{mr}")
+  when .ok(img_res)
+    pol_r = sbx.default_policy()
+    pol_r.allowed_caps = sbx.cap_bit(gvm.HostCap.fs_read)
+    pol_r.max_path_origin = hvt.Origin.ai_output
+    pol_r.max_branch_q8 = 1024
+    _ = iso.load(img_res.as_slice, pol_r)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.yield_host_call.to_u8, "H4c: yields after untrusted branch")
+    t.assert_eq(iso.pending_pc_q8(), 256, "H4c: pending pc_q8 is 256 (1.0 bit)")
+    _ = iso.resume_str("xy", hvt.Origin.trusted, 0)
+    t.assert_eq(iso.step().to_u8, gvm.VmStatus.halted.to_u8, "H4c: resumes and halts")
+    t.assert_eq(gvm.tag_pc_q8(iso.shadow[64]), 256, "H4c: resume_bytes preserved pc_q8=256 in mem shadow")
+    t.assert_eq(iso.halt_pc_q8(), 256, "H4c: resume_bytes preserved pc_q8=256 in return reg")
+  end
+end

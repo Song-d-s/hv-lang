@@ -501,7 +501,7 @@ def parse_cap_tok(tok: String) -> I32
   end
   ok = false
   v = parse_i64_tok(tok, &ok)
-  if ok and gvm.is_valid_host_cap(v.to_u16)
+  if ok and v >= 0 and v <= 65535 and gvm.is_valid_host_cap(v.to_u16)
     return v.to_i32
   end
   -1

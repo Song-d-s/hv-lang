@@ -486,7 +486,7 @@ def is_ctor_section_name(sname: String) -> Bool
   false
 end
 
-# Return the first non-empty constructor section name found in an ELF64 LE object.
+# Return the first non-empty constructor section name found in an ELF64 LE object or shared library.
 def find_elf64_init_ctor_section(bin: Slice[U8]) -> String
   if bin.len < 64
     return ""
@@ -501,43 +501,70 @@ def find_elf64_init_ctor_section(bin: Slice[U8]) -> String
   e_shentsize = binary.get_u16_le(bin, 58).to_usize
   e_shnum = binary.get_u16_le(bin, 60).to_usize
   e_shstrndx = binary.get_u16_le(bin, 62).to_usize
-  if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
-    return ""
-  end
-  if e_shoff > bin.len or e_shnum > (bin.len - e_shoff) / e_shentsize
-    return ""
-  end
-  str_hdr = e_shoff + e_shstrndx * e_shentsize
-  shstr_off = binary.get_u64_le(bin, str_hdr + 24).to_usize
-  shstr_size = binary.get_u64_le(bin, str_hdr + 32).to_usize
-  if shstr_off > bin.len or shstr_size > bin.len - shstr_off
-    return ""
-  end
-
-  i: Usize = 0
-  while i < e_shnum
-    sh = e_shoff + i * e_shentsize
-    sh_type = binary.get_u32_le(bin, sh + 4)
-    sec_size = binary.get_u64_le(bin, sh + 32).to_usize
-    if sec_size > 0
-      name_off = binary.get_u32_le(bin, sh).to_usize
-      sname = ""
-      if name_off < shstr_size
-        ns = shstr_off + name_off
-        ne = ns
-        while ne < shstr_off + shstr_size and bin[ne] != 0
-          ne += 1
+  if e_shoff > 0 and e_shentsize >= 64 and e_shnum > 0 and e_shstrndx < e_shnum and e_shoff <= bin.len and e_shnum <= (bin.len - e_shoff) / e_shentsize
+    str_hdr = e_shoff + e_shstrndx * e_shentsize
+    shstr_off = binary.get_u64_le(bin, str_hdr + 24).to_usize
+    shstr_size = binary.get_u64_le(bin, str_hdr + 32).to_usize
+    if shstr_off <= bin.len and shstr_size <= bin.len - shstr_off
+      i: Usize = 0
+      while i < e_shnum
+        sh = e_shoff + i * e_shentsize
+        sh_type = binary.get_u32_le(bin, sh + 4)
+        sec_size = binary.get_u64_le(bin, sh + 32).to_usize
+        if sec_size > 0
+          name_off = binary.get_u32_le(bin, sh).to_usize
+          sname = ""
+          if name_off < shstr_size
+            ns = shstr_off + name_off
+            ne = ns
+            while ne < shstr_off + shstr_size and bin[ne] != 0
+              ne += 1
+            end
+            sname = bin.slice(ns, ne).to_string
+          end
+          if sh_type == 14 or sh_type == 16 or is_ctor_section_name(sname)
+            if sname.len > 0
+              return sname
+            end
+            return ".init_array"
+          end
         end
-        sname = bin.slice(ns, ne).to_string
-      end
-      if sh_type == 14 or sh_type == 16 or is_ctor_section_name(sname)
-        if sname.len > 0
-          return sname
-        end
-        return ".init_array"
+        i += 1
       end
     end
-    i += 1
+  end
+  # Also inspect PT_DYNAMIC (p_type == 2) so stripped shared objects without section headers cannot bypass.
+  e_phoff = binary.get_u64_le(bin, 32).to_usize
+  e_phentsize = binary.get_u16_le(bin, 54).to_usize
+  e_phnum = binary.get_u16_le(bin, 56).to_usize
+  if e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0 and e_phoff <= bin.len and e_phnum <= (bin.len - e_phoff) / e_phentsize
+    pi: Usize = 0
+    while pi < e_phnum
+      ph = e_phoff + pi * e_phentsize
+      p_type = binary.get_u32_le(bin, ph)
+      if p_type == 2
+        dyn_off = binary.get_u64_le(bin, ph + 8).to_usize
+        dyn_sz = binary.get_u64_le(bin, ph + 32).to_usize
+        if dyn_off <= bin.len and dyn_sz <= bin.len - dyn_off
+          doff = dyn_off
+          while doff + 16 <= dyn_off + dyn_sz
+            d_tag = binary.get_u64_le(bin, doff)
+            d_val = binary.get_u64_le(bin, doff + 8)
+            if d_tag == 0
+              break
+            elsif d_tag == 12 and d_val != 0
+              return "DT_INIT"
+            elsif (d_tag == 25 or d_tag == 27) and d_val != 0
+              return "DT_INIT_ARRAY"
+            elsif (d_tag == 32 or d_tag == 33) and d_val != 0
+              return "DT_PREINIT_ARRAY"
+            end
+            doff += 16
+          end
+        end
+      end
+      pi += 1
+    end
   end
   ""
 end
@@ -592,16 +619,19 @@ def find_macho64_init_ctor_section(bin: Slice[U8]) -> String
       while si < nsects and soff + 80 <= off + cmdsize
         sec_size = binary.get_u64_le(bin, soff + 40)
         sec_flags = binary.get_u32_le(bin, soff + 64) & 0xFF
-        # S_MOD_INIT_FUNC_POINTERS == 0x9
+        # S_MOD_INIT_FUNC_POINTERS == 0x9, S_MOD_TERM_FUNC_POINTERS == 0xA
         if sec_size > 0
           ne = soff
           while ne < soff + 16 and bin[ne] != 0
             ne += 1
           end
           sname = bin.slice(soff, ne).to_string
-          if sec_flags == 9 or sname == "__mod_init_func" or sname == "__init_offsets"
+          if sec_flags == 9 or sec_flags == 10 or sname == "__mod_init_func" or sname == "__mod_term_func" or sname == "__init_offsets"
             if sname.len > 0
               return sname
+            end
+            if sec_flags == 10
+              return "__mod_term_func"
             end
             return "__mod_init_func"
           end
@@ -641,7 +671,7 @@ def find_coff_init_ctor_section(bin: Slice[U8]) -> String
         ne += 1
       end
       sname = bin.slice(sh, ne).to_string
-      if hvbc_str_starts_with(sname, ".CRT$XC")
+      if hvbc_str_starts_with(sname, ".CRT$XC") or hvbc_str_starts_with(sname, ".CRT$XI")
         return sname
       end
     end
@@ -662,17 +692,22 @@ def find_obj_init_ctor_any(bin: Slice[U8]) -> String
   find_coff_init_ctor_section(bin)
 end
 
-# Scan an ELF64/Mach-O/COFF object (.o/.obj) or static archive (.a/.lib) for C static constructors.
+# Scan an ELF64/Mach-O/COFF object (.o/.obj/.so/.dylib) or static archive (.a/.lib) for C static constructors.
+# Fails closed on GNU thin archives (!<thin>) and unrecognized/unreadable link inputs (e.g. ld scripts).
 def find_obj_or_archive_init_ctor(path: String) -> String
   raw_res = fs.read_bytes(path)
   raw = Array[U8].new()
   match raw_res
   when .err(_)
-    return ""
+    return "unreadable-link-input"
   when .ok(bytes)
     raw = bytes
   end
   sl = raw.as_slice
+  # GNU thin archive magic: "!<thin>\n" -> fail closed (external members could carry constructors).
+  if sl.len >= 8 and sl[0] == 33 and sl[1] == 60 and sl[2] == 116 and sl[3] == 104 and sl[4] == 105 and sl[5] == 110 and sl[6] == 62 and sl[7] == 10
+    return "!<thin>"
+  end
   # Unix/COFF ar archive magic: "!<arch>\n"
   if sl.len >= 8 and sl[0] == 33 and sl[1] == 60 and sl[2] == 97 and sl[3] == 114 and sl[4] == 99 and sl[5] == 104 and sl[6] == 62 and sl[7] == 10
     off: Usize = 8
@@ -691,9 +726,26 @@ def find_obj_or_archive_init_ctor(path: String) -> String
         break
       end
       if msz >= 20
-        found = find_obj_init_ctor_any(sl.slice(data_off, data_off + msz))
-        if found.len > 0
-          return found
+        obj_off = data_off
+        obj_len = msz
+        # Handle BSD/macOS ar extended member names ("#1/<len>") prepended inside member payload.
+        if hdr[0] == 35 and hdr[1] == 49 and hdr[2] == 47
+          nlen: Usize = 0
+          ni: Usize = 3
+          while ni < 16 and hdr[ni] >= 48 and hdr[ni] <= 57
+            nlen = nlen * 10 + (hdr[ni] - 48).to_usize
+            ni += 1
+          end
+          if nlen > 0 and nlen < obj_len
+            obj_off += nlen
+            obj_len -= nlen
+          end
+        end
+        if obj_len >= 20
+          found = find_obj_init_ctor_any(sl.slice(obj_off, obj_off + obj_len))
+          if found.len > 0
+            return found
+          end
         end
       end
       next_off = data_off + msz
@@ -703,6 +755,13 @@ def find_obj_or_archive_init_ctor(path: String) -> String
       off = next_off
     end
     return ""
+  end
+  # Require a recognized binary object/shared-lib format so linker scripts or unknown archives cannot bypass scanning.
+  is_elf64 = (sl.len >= 64 and sl[0] == 0x7F and sl[1] == 69 and sl[2] == 76 and sl[3] == 70 and sl[4] == 2 and sl[5] == 1)
+  is_macho64 = (sl.len >= 32 and binary.get_u32_le(sl, 0) == 0xFEEDFACF)
+  is_coff = (sl.len >= 20 and (binary.get_u16_le(sl, 0) == 0x8664 or binary.get_u16_le(sl, 0) == 0xAA64))
+  if !is_elf64 and !is_macho64 and !is_coff
+    return "unverified-link-input"
   end
   find_obj_init_ctor_any(sl)
 end
@@ -726,14 +785,14 @@ def extract_elf64_section(bin: Slice[U8], target_name: String) -> Array[U8]?
   if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
     return nil
   end
-  if e_shoff + e_shnum * e_shentsize > bin.len
+  if e_shoff > bin.len or e_shnum > (bin.len - e_shoff) / e_shentsize
     return nil
   end
 
   str_hdr = e_shoff + e_shstrndx * e_shentsize
   shstr_off = binary.get_u64_le(bin, str_hdr + 24).to_usize
   shstr_size = binary.get_u64_le(bin, str_hdr + 32).to_usize
-  if shstr_off + shstr_size > bin.len
+  if shstr_off > bin.len or shstr_size > bin.len - shstr_off
     return nil
   end
 
@@ -751,7 +810,7 @@ def extract_elf64_section(bin: Slice[U8], target_name: String) -> Array[U8]?
       if sname == target_name
         sec_off = binary.get_u64_le(bin, sh + 24).to_usize
         sec_size = binary.get_u64_le(bin, sh + 32).to_usize
-        if sec_off + sec_size <= bin.len
+        if sec_off <= bin.len and sec_size <= bin.len - sec_off
           res = Array[U8].new()
           k: Usize = 0
           while k < sec_size
@@ -777,14 +836,17 @@ def find_hvbc_in_rodata(rodata: Slice[U8]) -> Array[U8]?
     if rodata[i] == 72 and rodata[i + 1] == 86 and rodata[i + 2] == 66 and rodata[i + 3] == 67
       cand = rodata.slice(i, rodata.len)
       layout = ver.HvbcLayout.zero()
-      if ver.verify_image(cand, &layout) == hvt.VerifyErr.ok
-        out = Array[U8].new()
-        k: Usize = 0
-        while k < layout.total_len
-          out.push(cand[k])
-          k += 1
+      if ver.compute_layout(cand, &layout) == hvt.VerifyErr.ok
+        exact = cand.slice(0, layout.total_len)
+        if ver.verify_image(exact, &layout) == hvt.VerifyErr.ok
+          out = Array[U8].new()
+          k: Usize = 0
+          while k < layout.total_len
+            out.push(exact[k])
+            k += 1
+          end
+          return out
         end
-        return out
       end
     end
     i += 1
@@ -958,19 +1020,14 @@ def inspect_binary_file_full(path: String, require_note: Bool, expected_pubkey_h
       puts("  attested      : #{att}")
       puts("  source_merkle : #{src_hex}")
       puts("  hvbc_blake3   : #{bc_hex}")
-      if bc_hex != actual_bc_hex
-        puts("  WARNING: .note.hv hvbc_blake3 mismatch!")
+      if ver.verify_note_hv(note.as_slice.slice(0, 192), bc.as_slice) != hvt.VerifyErr.ok
+        puts("  WARNING: .note.hv integrity/signature verification FAILED!")
         return 126
       end
       if att == 1
         pk_sl = note.as_slice.slice(80, 112)
-        sig_sl = note.as_slice.slice(112, 176)
         pk_hex = hex.encode(pk_sl)
         puts("  ed25519_pub   : #{pk_hex}")
-        if !cry.ed25519_verify(pk_sl, note.as_slice.slice(0, 80), sig_sl)
-          puts("  WARNING: .note.hv Ed25519 signature verification FAILED!")
-          return 126
-        end
         if expected_pubkey_hex.len > 0 and pk_hex != expected_pubkey_hex
           puts("  WARNING: .note.hv Ed25519 public key mismatch (expected #{expected_pubkey_hex})!")
           return 126
@@ -1122,9 +1179,9 @@ def inspect_ledger_file(
         chain_err = "non-monotonic causal_id at record #{i} (#{cid} <= #{prev_cid})"
       end
     end
-    if pcid > cid
+    if (cid > 0 and pcid >= cid) or pcid > cid
       chain_ok = false
-      chain_err = "invalid parent_cid #{pcid} > causal_id #{cid} at record #{i}"
+      chain_err = "invalid parent_cid #{pcid} >= causal_id #{cid} at record #{i}"
     end
     if rsv != 0
       chain_ok = false
@@ -1211,8 +1268,31 @@ def inspect_ledger_file(
   end
 
   if json_out
+    esc_path_b = Array[U8].new()
+    pp = path.cstr
+    epi: Usize = 0
+    while epi < path.len
+      ch = pp[epi]
+      if ch == 34 or ch == 92
+        esc_path_b.push(92)
+        esc_path_b.push(ch)
+      elsif ch == 10
+        esc_path_b.push(92)
+        esc_path_b.push(110)
+      elsif ch == 13
+        esc_path_b.push(92)
+        esc_path_b.push(114)
+      elsif ch == 9
+        esc_path_b.push(92)
+        esc_path_b.push(116)
+      else
+        esc_path_b.push(ch)
+      end
+      epi += 1
+    end
+    esc_path = esc_path_b.as_slice.to_string
     puts("{")
-    puts("  \"file\": \"#{path}\",")
+    puts("  \"file\": \"#{esc_path}\",")
     puts("  \"version\": #{ver_n},")
     puts("  \"count\": #{count},")
     puts("  \"first_cid\": #{first_cid},")

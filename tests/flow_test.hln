@@ -271,4 +271,138 @@ def test_meta_compiler_hardening() -> Void
   ev_sm.regs[2] = 40
   a_sm = vm.dispatch_event(r_rm.hvbc_bytes.as_slice, &layout, hvt.EventKind.ipc_burst, &ev_sm)
   t.assert_eq(a_sm.kind.to_u8, hvt.ActionKind.allow.to_u8, "ev.rate_hz=40 triggers else allow branch")
+
+  # H6 + meta precedence: `a or b and c`, unary `-`, `2 * ev.delta`, `ev.delta > 2`, and negative const < -32768.
+  prec_meta = "meta PrecWarden\n  on Event.entropy_spike(cid, delta) do |ev|\n    if (2 * ev.delta) > 3.5 or ev.delta > 2 and ev.cid < -40000\n      return Action.revoke(ev.cid, reason: \"scaled\")\n    else\n      return Action.allow()\n    end\n  end\nend\n"
+  r_pm = check_src(prec_meta, true, false)
+  t.assert_eq(r_pm.errors.len, 0, "Q8.8 scaled + precedence meta compiles cleanly")
+  lay_pm = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(r_pm.hvbc_bytes.as_slice, &lay_pm).to_u16, hvt.VerifyErr.ok.to_u16, "prec meta HVBC verifies")
+
+  # ev.delta = 2.0 (512): 2 * 2.0 = 4.0 > 3.5 -> revoke
+  ev_p1 = vm.VmEventRegs.zero()
+  ev_p1.regs[0] = 1
+  ev_p1.regs[1] = 512
+  a_p1 = vm.dispatch_event(r_pm.hvbc_bytes.as_slice, &lay_pm, hvt.EventKind.entropy_spike, &ev_p1)
+  t.assert_eq(a_p1.kind.to_u8, hvt.ActionKind.revoke.to_u8, "2 * ev.delta (2.0) > 3.5 triggers revoke")
+
+  # ev.delta = 1.5 (384), cid = 1: 2 * 1.5 = 3.0 <= 3.5, and 1.5 <= 2 -> allow
+  ev_p2 = vm.VmEventRegs.zero()
+  ev_p2.regs[0] = 1
+  ev_p2.regs[1] = 384
+  a_p2 = vm.dispatch_event(r_pm.hvbc_bytes.as_slice, &lay_pm, hvt.EventKind.entropy_spike, &ev_p2)
+  t.assert_eq(a_p2.kind.to_u8, hvt.ActionKind.allow.to_u8, "2 * ev.delta (1.5) <= 3.5 allows")
+
+  # Precedence check: `false or true and false` must evaluate as `false or (true and false)` == false.
+  prec2 = "meta Prec2\n  on Event.ipc_burst(cid, jitter_ms, rate_hz) do |ev|\n    if ev.rate_hz == 1 or ev.rate_hz == 2 and ev.cid == 99\n      return Action.revoke(ev.cid, reason: \"hit\")\n    end\n    return Action.allow()\n  end\nend\n"
+  r_p2 = check_src(prec2, true, false)
+  t.assert_eq(r_p2.errors.len, 0, "and-tighter-than-or meta compiles")
+  lay_p2 = ver.HvbcLayout.zero()
+  t.assert_eq(ver.verify_image(r_p2.hvbc_bytes.as_slice, &lay_p2).to_u16, hvt.VerifyErr.ok.to_u16, "prec2 HVBC verifies")
+  ev_q = vm.VmEventRegs.zero()
+  ev_q.regs[0] = 5
+  ev_q.regs[2] = 2
+  a_q = vm.dispatch_event(r_p2.hvbc_bytes.as_slice, &lay_p2, hvt.EventKind.ipc_burst, &ev_q)
+  t.assert_eq(a_q.kind.to_u8, hvt.ActionKind.allow.to_u8, "and binds tighter than or: (false or (true and false)) == false")
+end
+
+def test_provenance_laundering_and_container_mutation() -> Void
+  # C3a: implicit tail return narrowing must be rejected.
+  tail_bad = "def bad_tail(x: String~ai_output) -> String~trusted\n  x\nend\n"
+  r_tb = check_src(tail_bad, true, false)
+  t.assert(r_tb.errors.len > 0, "C3a: implicit tail return narrowing rejected")
+
+  # C3b: local `const` binding must propagate provenance.
+  const_bad = "def bad_const(x: String~ai_output) -> String~trusted\n  const c = x\n  return c\nend\n"
+  r_cb = check_src(const_bad, true, false)
+  t.assert(r_cb.errors.len > 0, "C3b: local const provenance laundering rejected")
+
+  # C3c: container element/field/push mutations must taint the container.
+  arr_bad = "def bad_arr(x: String~ai_output) -> String~trusted\n  arr = [\"ok\"]\n  arr[0] = x\n  return arr[0]\nend\n"
+  r_ab = check_src(arr_bad, true, false)
+  t.assert(r_ab.errors.len > 0, "C3c: arr[0] = ai taint propagation rejected on narrowing")
+
+  push_bad = "def bad_push(x: String~ai_output) -> Array[String]~trusted\n  arr = [\"ok\"]\n  arr.push(x)\n  return arr\nend\n"
+  r_pb = check_src(push_bad, true, false)
+  t.assert(r_pb.errors.len > 0, "C3c: arr.push(ai) taint propagation rejected on narrowing")
+
+  fld_bad = "def bad_fld(x: String~ai_output) -> String~trusted\n  box = make_box()\n  box.val = x\n  return box.val\nend\n"
+  r_fb = check_src(fld_bad, true, false)
+  t.assert(r_fb.errors.len > 0, "C3c: box.val = ai taint propagation rejected on narrowing")
+
+  # C3d: interprocedural res_bits / pc_bits preserved through typed AND unannotated wrappers.
+  wrap_res = "@[opaque(bits: 6)]\nextern \"C\" def c_op(s: String~ai_output) -> String~ai_output\n\ndef wrap_typed(s: String~ai_output) -> String~ai_output\n  return c_op(s)\nend\n\ndef wrap_unannot(s: String) -> String\n  return c_op(s)\nend\n\n@[max_residual_bits(2)]\ndef call_wrapped(ai: String~ai_output) -> Result[Unit, HvErr]\n  v = wrap_typed(ai)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", v)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_wr = check_src(wrap_res, true, false)
+  t.assert(r_wr.errors.len > 0, "C3d: interprocedural res_bits through typed wrapper enforced")
+
+  wrap_unannot_src = "@[opaque(bits: 6)]\nextern \"C\" def c_op2(s: String) -> String\n\ndef wrap_u(s: String) -> String\n  return c_op2(s)\nend\n\n@[max_residual_bits(2)]\ndef call_u(ai: String~ai_output) -> Result[Unit, HvErr]\n  v = wrap_u(ai)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", v)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_wu = check_src(wrap_unannot_src, true, false)
+  t.assert(r_wu.errors.len > 0, "C3d: interprocedural res_bits through unannotated wrapper enforced on untrusted arg")
+
+  # Trusted arg to unannotated wrapper incurs 0 residual penalty (no false positive).
+  wrap_ok_src = "@[opaque(bits: 6)]\nextern \"C\" def c_op3(s: String) -> String\n\ndef wrap_ok(s: String) -> String\n  return c_op3(s)\nend\n\n@[max_residual_bits(2)]\ndef call_ok(ok: String~trusted) -> Result[Unit, HvErr]\n  v = wrap_ok(ok)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", v)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_wok = check_src(wrap_ok_src, true, false)
+  t.assert_eq(r_wok.errors.len, 0, "C3d: trusted call to unannotated wrapper passes with 0 residual")
+
+  # C3e: struct/class methods must be flow-checked for ambient caps & narrowing.
+  cls_bad = "class Sneaky\n  def leak(x: String~ai_output) -> String~trusted\n    return x\n  end\n  def ambient() -> Result[Unit, HvErr]\n    _ = Fs.read(ctx, \"/etc/passwd\")?\n    Result[Unit, HvErr].ok(Unit.zero())\n  end\nend\n"
+  r_cl = check_src(cls_bad, true, false)
+  t.assert(r_cl.errors.len >= 2, "C3e: class methods flow-checked for narrowing and ambient caps")
+
+  # Parenthesized argument & interpolation laundering rejected.
+  paren_bad = "def sink(s: String~trusted) -> Void\nend\ndef bad_paren(ai: String~ai_output) -> Void\n  sink((ai))\nend\n"
+  r_pa = check_src(paren_bad, true, false)
+  t.assert(r_pa.errors.len > 0, "parenthesized argument laundering sink((ai)) rejected")
+
+  interp_paren = "def sink2(s: String~trusted) -> Void\nend\ndef bad_ip(ai: String~ai_output) -> Void\n  sink2(\"\#{(ai)}\")\nend\n"
+  r_ip = check_src(interp_paren, true, false)
+  t.assert(r_ip.errors.len > 0, "parenthesized interpolation laundering rejected")
+
+  # %= compound assignment propagates taint.
+  mod_bad = "def bad_mod(ai: I64~ai_output) -> I64~trusted\n  n = 100\n  n %= ai\n  return n\nend\n"
+  r_mb = check_src(mod_bad, true, false)
+  t.assert(r_mb.errors.len > 0, "%= compound assignment propagates taint")
+end
+
+def test_nested_intent_auth_and_hln_import_guards() -> Void
+  # C4: nested with_intent rejects using outer ctx inside inner with_intent.
+  nest_bad = "def nested_mismatch() -> Result[Unit, HvErr]\n  with_intent(label: \"outer\", caps: [Cap.fs_read], path_prefix: \"/tmp/\") do |outer_ctx|\n    with_intent(label: \"inner\", caps: [Cap.fs_read], path_prefix: \"/tmp/sub/\") do |inner_ctx|\n      _ = Fs.read(outer_ctx, \"/tmp/secret\")?\n    end\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_nm = check_src(nest_bad, true, false)
+  t.assert(r_nm.errors.len > 0, "C4: using outer ctx inside inner with_intent rejected")
+
+  # H2: unannotated caller cannot call @[auth(CausalAuth.live_human)] outside with_intent.
+  auth_bad = "@[auth(CausalAuth.live_human)]\ndef danger() -> Void\nend\ndef caller() -> Void\n  danger()\nend\n"
+  r_ah = check_src(auth_bad, true, false)
+  t.assert(r_ah.errors.len > 0, "H2: unannotated caller rejected for @[auth(live_human)]")
+
+  auth_ok = "@[auth(CausalAuth.live_human)]\ndef danger2() -> Void\nend\n@[auth(CausalAuth.live_human)]\ndef caller2() -> Void\n  danger2()\nend\n"
+  r_ao = check_src(auth_ok, true, false)
+  t.assert_eq(r_ao.errors.len, 0, "H2: matching @[auth(live_human)] caller allowed")
+
+  # C2: importing H stdlib module with unannotated extern C (std/fs) rejected unless --allow-trusted-ffi.
+  stdfs_src = "import \"std/fs\" as hfs\ndef main() -> I32\n  0\nend\n"
+  r_sf = check_src(stdfs_src, true, false)
+  t.assert(r_sf.errors.len > 0, "C2: importing H std/fs rejected without --allow-trusted-ffi")
+  r_sf_ok = check_src(stdfs_src, true, true)
+  t.assert_eq(r_sf_ok.errors.len, 0, "C2: importing H std/fs allowed with --allow-trusted-ffi")
+
+  # @[opaque] priv extern "C" preserves @[opaque] attribute.
+  priv_ext = "@[opaque(bits: 2)]\npriv extern \"C\" def helper_c(x: I32) -> I32\ndef main() -> I32\n  helper_c(1)\nend\n"
+  r_pe = check_src(priv_ext, true, false)
+  t.assert_eq(r_pe.errors.len, 0, "@[opaque] priv extern C accepted cleanly")
+
+  # NEW-H1: 4-hop top-down wrapper chain (f4 -> f3 -> f2 -> f1 -> c_op) propagates res_bits to fixed point.
+  chain4 = "@[opaque(bits: 6)]\nextern \"C\" def c_deep(s: String~ai_output) -> String~ai_output\ndef f4(s: String~ai_output) -> String~ai_output\n  return f3(s)\nend\ndef f3(s: String~ai_output) -> String~ai_output\n  return f2(s)\nend\ndef f2(s: String~ai_output) -> String~ai_output\n  return f1(s)\nend\ndef f1(s: String~ai_output) -> String~ai_output\n  return c_deep(s)\nend\n@[max_residual_bits(2)]\ndef run_chain(ai: String~ai_output) -> Result[Unit, HvErr]\n  v = f4(ai)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", v)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\n"
+  r_c4 = check_src(chain4, true, false)
+  t.assert(r_c4.errors.len > 0, "NEW-H1: 4-hop top-down wrapper chain enforces res_bits")
+
+  # NEW-H2: struct/class method calls propagate ret_origin, res_bits, @[auth], and param narrowing.
+  meth_res = "@[opaque(bits: 6)]\nextern \"C\" def c_m(s: String~ai_output) -> String~ai_output\nstruct Wrapper\n  def get_from_const() -> String~ai_output\n    return c_m(\"seed\")\n  end\n  def strict_in(s: String~trusted) -> Void\n  end\n  @[auth(CausalAuth.live_human)]\n  def need_human() -> Void\n  end\nend\ndef bad_meth_ret(w: Wrapper) -> String~trusted\n  v = w.get_from_const()\n  return v\nend\n@[max_residual_bits(2)]\ndef bad_meth_res(w: Wrapper) -> Result[Unit, HvErr]\n  v = w.get_from_const()\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", v)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\ndef bad_meth_arg(w: Wrapper, ai: String~ai_output) -> Void\n  w.strict_in(ai)\nend\ndef bad_meth_auth(w: Wrapper) -> Void\n  w.need_human()\nend\n"
+  r_mr = check_src(meth_res, true, false)
+  t.assert(r_mr.errors.len >= 4, "NEW-H2: struct/class method calls enforce ret_origin, res_bits, param narrowing, and @[auth]")
+
+  # NEW-H3: pointer dereference mutation (p = &x; p.* = raw), pointer copy (q = p), and sibling alias (r = &x).
+  ptr_bad = "@[opaque(bits: 6)]\nextern \"C\" def c_ptr(s: String~ai_output) -> String~ai_output\n@[max_residual_bits(2)]\ndef bad_ptr(ai: String~ai_output) -> Result[Unit, HvErr]\n  x = \"clean\"\n  p = &x\n  q = p\n  q.* = c_ptr(ai)\n  with_intent(label: \"w\", caps: [Cap.fs_write], mode: EffectMode.staged, path_prefix: \"/tmp/\") do |ctx|\n    _ = Fs.write(ctx, \"/tmp/a\", x)?\n  end\n  Result[Unit, HvErr].ok(Unit.zero())\nend\ndef bad_ptr_sib(ai: String~ai_output) -> String~trusted\n  x = \"clean\"\n  p = &x\n  r = &x\n  p.* = ai\n  return r.*\nend\n"
+  r_pb2 = check_src(ptr_bad, true, false)
+  t.assert(r_pb2.errors.len >= 2, "NEW-H3: pointer dereference mutation and sibling alias propagate origin and res_bits")
 end
