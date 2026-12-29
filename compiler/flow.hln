@@ -545,16 +545,64 @@ class FlowChecker
     mod_path
   end
 
-  def resolve_hlv_import(mod_path: String) -> String
-    cand = "#{mod_path}.hlv"
-    if fs.exists(cand)
-      return cand
+  def ends_with_ci(s: String, sfx: String) -> Bool
+    if sfx.len > s.len
+      return false
+    end
+    off = s.len - sfx.len
+    i: Usize = 0
+    while i < sfx.len
+      a = s[off + i]
+      b = sfx[i]
+      if a >= 65 and a <= 90
+        a = a + 32
+      end
+      if b >= 65 and b <= 90
+        b = b + 32
+      end
+      if a != b
+        return false
+      end
+      i += 1
+    end
+    true
+  end
+
+  def is_foreign_interop_import(mod_path: String) -> Bool
+    self.ends_with_ci(mod_path, ".hpp") or self.ends_with_ci(mod_path, ".hh") or self.ends_with_ci(mod_path, ".hxx") or self.ends_with_ci(mod_path, ".h") or self.ends_with_ci(mod_path, ".v")
+  end
+
+  def resolve_foreign_import_file(mod_path: String) -> String
+    if fs.exists(mod_path)
+      return mod_path
     end
     di: Usize = 0
     while di < @include_dirs.len
       dir = @include_dirs[di]
       if dir.len > 0
-        cand2 = "#{dir}/#{mod_path}.hlv"
+        cand = "#{dir}/#{mod_path}"
+        if fs.exists(cand)
+          return cand
+        end
+      end
+      di += 1
+    end
+    ""
+  end
+
+  def resolve_hlv_import(mod_path: String) -> String
+    with_ext = "#{mod_path}.hlv"
+    if self.ends_with_ci(mod_path, ".hlv")
+      with_ext = mod_path
+    end
+    if fs.exists(with_ext)
+      return with_ext
+    end
+    di: Usize = 0
+    while di < @include_dirs.len
+      dir = @include_dirs[di]
+      if dir.len > 0
+        cand2 = "#{dir}/#{with_ext}"
         if fs.exists(cand2)
           return cand2
         end
@@ -565,15 +613,18 @@ class FlowChecker
   end
 
   def resolve_hln_import(mod_path: String) -> String
-    cand = "#{mod_path}.hln"
-    if fs.exists(cand)
-      return cand
+    with_ext = "#{mod_path}.hln"
+    if self.ends_with_ci(mod_path, ".hln")
+      with_ext = mod_path
+    end
+    if fs.exists(with_ext)
+      return with_ext
     end
     di: Usize = 0
     while di < @include_dirs.len
       dir = @include_dirs[di]
       if dir.len > 0
-        cand2 = "#{dir}/#{mod_path}.hln"
+        cand2 = "#{dir}/#{with_ext}"
         if fs.exists(cand2)
           return cand2
         end
@@ -666,7 +717,11 @@ class FlowChecker
   end
 
   def is_hv_own_stdlib(mod_path: String) -> Bool
-    mod_path == "std/hv" or mod_path == "std/hv_sandbox" or mod_path == "std/hv_host"
+    m = mod_path
+    if self.ends_with_ci(m, ".hln") and m.len > 4
+      m = m.slice(0, m.len - 4).to_string
+    end
+    m == "std/hv" or m == "std/hv_sandbox" or m == "std/hv_host"
   end
 
   def normalize_rel_path(path: String) -> String
@@ -697,28 +752,32 @@ class FlowChecker
     if !self.is_hv_own_stdlib(mod_path)
       return false
     end
+    m = mod_path
+    if self.ends_with_ci(m, ".hln") and m.len > 4
+      m = m.slice(0, m.len - 4).to_string
+    end
     norm = self.normalize_rel_path(resolved_file)
     # Only skip HV's own stdlib when resolved from HV's runtime root (not shadowed by a user -I file).
     hv_e = env.get("HV_HOME")
-    if hv_e != nil and hv_e.len > 0 and norm == self.normalize_rel_path("#{hv_e}/#{mod_path}.hln")
+    if hv_e != nil and hv_e.len > 0 and norm == self.normalize_rel_path("#{hv_e}/#{m}.hln")
       return true
     end
-    if norm == "#{mod_path}.hln" and fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
+    if norm == "#{m}.hln" and fs.exists("runtime/hv_os.c") and fs.exists("std/hv.hln")
       return true
     end
     exe = proc.exe_path()
     if exe.len > 0
       p1 = fpath.dirname(fpath.dirname(exe))
-      if norm == self.normalize_rel_path("#{p1}/share/hv-lang/#{mod_path}.hln") or norm == self.normalize_rel_path("#{p1}/#{mod_path}.hln")
+      if norm == self.normalize_rel_path("#{p1}/share/hv-lang/#{m}.hln") or norm == self.normalize_rel_path("#{p1}/#{m}.hln")
         return true
       end
       p2 = fpath.dirname(p1)
-      if norm == self.normalize_rel_path("#{p2}/#{mod_path}.hln")
+      if norm == self.normalize_rel_path("#{p2}/#{m}.hln")
         return true
       end
     end
     home_e = env.get("HOME")
-    if home_e != nil and home_e.len > 0 and norm == self.normalize_rel_path("#{home_e}/.local/share/hv-lang/#{mod_path}.hln")
+    if home_e != nil and home_e.len > 0 and norm == self.normalize_rel_path("#{home_e}/.local/share/hv-lang/#{m}.hln")
       return true
     end
     false
@@ -726,15 +785,18 @@ class FlowChecker
 
   def resolve_hln_import_ex(mod_path: String, out_from_h_std: Ptr[Bool]) -> String
     out_from_h_std.* = false
-    cand = "#{mod_path}.hln"
-    if fs.exists(cand)
-      return cand
+    with_ext = "#{mod_path}.hln"
+    if self.ends_with_ci(mod_path, ".hln")
+      with_ext = mod_path
+    end
+    if fs.exists(with_ext)
+      return with_ext
     end
     di: Usize = 0
     while di < @include_dirs.len
       dir = @include_dirs[di]
       if dir.len > 0
-        cand2 = "#{dir}/#{mod_path}.hln"
+        cand2 = "#{dir}/#{with_ext}"
         if fs.exists(cand2)
           return cand2
         end
@@ -743,7 +805,7 @@ class FlowChecker
     end
     h_std = self.resolve_h_std_root()
     if h_std.len > 0
-      cand3 = "#{h_std}/#{mod_path}.hln"
+      cand3 = "#{h_std}/#{with_ext}"
       if fs.exists(cand3)
         out_from_h_std.* = true
         return cand3
@@ -761,6 +823,21 @@ class FlowChecker
     while ii < imports.len
       mod_path = self.extract_import_path(imports[ii])
       if mod_path.len > 0
+        if self.is_foreign_interop_import(mod_path)
+          if @policy_strict
+            self.add_err(0, "foreign native import '#{mod_path}' is forbidden under --policy=strict (bypasses HV FFI and static-constructor audit)")
+          elsif !@allow_trusted_ffi
+            self.add_err(0, "foreign native import '#{mod_path}' requires --allow-trusted-ffi under --policy=audit")
+          else
+            @res.ffi_unverified = true
+            f_cand = self.resolve_foreign_import_file(mod_path)
+            if f_cand.len > 0 and !self.is_visited_mod(visited, f_cand)
+              visited.push(f_cand)
+            end
+          end
+          ii += 1
+          next
+        end
         cand_hv = self.resolve_hlv_import(mod_path)
         if cand_hv.len > 0
           alias = self.extract_import_alias(imports[ii], mod_path)

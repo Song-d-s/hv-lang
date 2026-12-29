@@ -4,6 +4,9 @@ All notable changes to HV ("H Vigil") (`hv-lang`) are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Foreign native import & explicit `.hln` FFI audit guards (`compiler/flow.hln`, `tests/flow_test.hln`):** Rejected foreign C/C++/V native imports (`.hpp`, `.hh`, `.hxx`, `.h`, `.v`, case-insensitively) unconditionally under `--policy=strict` and required `--allow-trusted-ffi` (marking `FfiPosture.unverified` and hashing into `.note.hv` source Merkle) under `--policy=audit`, closing an FFI/ctor audit bypass when compiled with `hlc`'s native header/V import support. Also avoided double-appending `.hln`/`.hlv` in `resolve_hln_import*` and `resolve_hlv_import` so explicit `import "foo.hln"` declarations are always audited for unannotated `extern "C"`.
+
 ## [0.1.2] - 2026-12-28
 
 ### Fixed

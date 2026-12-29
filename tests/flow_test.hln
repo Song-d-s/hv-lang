@@ -412,3 +412,40 @@ def test_lexer_char_literal_in_interpolation() -> Void
   r = check_src(src, true, false)
   t.assert_eq(r.errors.len, 0, "char literal '\"' inside string interpolation lexes and checks cleanly")
 end
+
+
+def test_foreign_interop_and_explicit_hln_import_guards() -> Void
+  # Foreign C++/C/V imports (.hpp/.hh/.hxx/.h/.v and uppercase variants) are forbidden under --policy=strict
+  # even if --allow-trusted-ffi is set, because hlc compiles external C++/V glue outside HV's FFI/ctor audit.
+  fgn_cases = [
+    "import \"evil.hpp\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"evil.hh\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"evil.hxx\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"evil.h\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"evil.v\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"EVIL.HPP\" as e\ndef main() -> I32\n  0\nend\n",
+    "import \"EVIL.V\" as e\ndef main() -> I32\n  0\nend\n"
+  ]
+  ci: Usize = 0
+  while ci < fgn_cases.len
+    rs1 = check_src(fgn_cases[ci], true, false)
+    t.assert(rs1.errors.len > 0, "foreign import rejected under --policy=strict")
+    rs2 = check_src(fgn_cases[ci], true, true)
+    t.assert(rs2.errors.len > 0, "foreign import rejected under --policy=strict even with --allow-trusted-ffi")
+    ra1 = check_src(fgn_cases[ci], false, false)
+    t.assert(ra1.errors.len > 0, "foreign import rejected under --policy=audit without --allow-trusted-ffi")
+    ra2 = check_src(fgn_cases[ci], false, true)
+    t.assert_eq(ra2.errors.len, 0, "foreign import allowed under --policy=audit with --allow-trusted-ffi")
+    t.assert(ra2.ffi_unverified, "foreign import under --policy=audit --allow-trusted-ffi sets ffi_unverified")
+    ci += 1
+  end
+
+  # Explicit .hln extension import (`import "std/fs.hln"`) must still be audited for unannotated extern "C"
+  # instead of being skipped via double-suffixing (`std/fs.hln.hln`).
+  exp_hln = "import \"std/fs.hln\" as hfs\ndef main() -> I32\n  0\nend\n"
+  r_eh = check_src(exp_hln, true, false)
+  t.assert(r_eh.errors.len > 0, "explicit .hln suffix import std/fs.hln still audited and rejected")
+  r_eh_ok = check_src(exp_hln, true, true)
+  t.assert_eq(r_eh_ok.errors.len, 0, "explicit .hln suffix import allowed with --allow-trusted-ffi")
+  t.assert(r_eh_ok.ffi_unverified, "explicit .hln suffix import marks ffi_unverified")
+end
