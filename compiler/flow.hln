@@ -628,6 +628,40 @@ class FlowChecker
     if fs.exists("/usr/share/h/std/result.hln")
       return "/usr/share/h"
     end
+    # Fall back to locating hlc / hlc.exe on PATH (e.g. portable CI or custom install prefixes).
+    path_env = env.get("PATH")
+    if path_env != nil and path_env.len > 0
+      sep: U8 = 58 # ':'
+      os_env = env.get("OS")
+      if os_env != nil and os_env == "Windows_NT"
+        sep = 59 # ';'
+      end
+      ps: Usize = 0
+      while ps <= path_env.len
+        pe = ps
+        while pe < path_env.len and path_env[pe] != sep
+          pe += 1
+        end
+        if pe > ps
+          dir = path_env.slice(ps, pe).to_string
+          if fs.exists("#{dir}/hlc") or fs.exists("#{dir}/hlc.exe")
+            p_par = fpath.dirname(dir)
+            if p_par.len > 0
+              if fs.exists("#{p_par}/share/h/std/result.hln")
+                return "#{p_par}/share/h"
+              end
+              if fs.exists("#{p_par}/std/result.hln")
+                return p_par
+              end
+            end
+          end
+        end
+        if pe >= path_env.len
+          break
+        end
+        ps = pe + 1
+      end
+    end
     ""
   end
 

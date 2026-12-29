@@ -674,7 +674,7 @@ def make_thin_macho64(with_init_ctor: Bool) -> Array[U8]
 end
 
 def test_ctor_archive_pt_dynamic_and_fat_macho_regressions() -> Void
-  tmp_ar = "/tmp/hv_ar_reg_test.a"
+  tmp_ar = "#{fs.temp_dir()}/hv_ar_reg_test.a"
   empty_body = Array[U8].new()
 
   # 1. Corrupt ar trailer must fail closed ("unverified-link-input")
