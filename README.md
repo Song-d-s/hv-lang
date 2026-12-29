@@ -25,9 +25,6 @@
 `hv-lang` is the repository for **HV ("H Vigil")** (`.hlv`), a security-hardened userspace dialect of the **H** programming language ([h-lang.dev/hv/](https://h-lang.dev/hv/)).
 
 > [!NOTE]
-> AI has been used for codegen/docs throughout the project, but it is routinely audited by humans.
-
-> [!NOTE]
 > HV also uses the **H** standard library (`std/`) for pure userspace modules (strings, math, collections, parsers, encoding, hashing, compression, etc.). OS capability operations (filesystem, networking, processes, environment reads, and Broker-held crypto) go through HV's Broker-backed `std/hv` module inside `with_intent`, since direct ambient OS syscalls are blocked in the sandboxed Target.
 
 ## HV vs H: Choosing the Right Dialect
