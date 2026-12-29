@@ -37,7 +37,7 @@ jobs:
 
       - name: Install H toolchain (hlc)
         run: |
-          H_VER="0.5.3"
+          H_VER="0.5.4"
           curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-linux-x86_64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-linux-x86_64/bin" >> "$GITHUB_PATH"
@@ -56,7 +56,7 @@ jobs:
 
       - name: Install H toolchain (hlc)
         run: |
-          H_VER="0.5.3"
+          H_VER="0.5.4"
           curl -fsSL "https://github.com/hlangdev/h-lang/releases/download/v${H_VER}/h-${H_VER}-macos-arm64.tar.gz" -o /tmp/h.tar.gz
           tar -xzf /tmp/h.tar.gz -C /tmp
           echo "/tmp/h-${H_VER}-macos-arm64/bin" >> "$GITHUB_PATH"
@@ -96,7 +96,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $hVer = '0.5.3'
+          $hVer = '0.5.4'
           $zip = Join-Path $env:TEMP "h-$hVer-windows-x86_64.zip"
           $dest = Join-Path $env:TEMP 'h-toolchain'
           Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/hlangdev/h-lang/releases/download/v$hVer/h-$hVer-windows-x86_64.zip" -OutFile $zip
