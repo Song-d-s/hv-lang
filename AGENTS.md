@@ -8,7 +8,7 @@ Full reference: [SPEC.md](SPEC.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [age
 - **Frozen syntax & spec:** Do not edit `SPEC.md` or invent syntax outside Draft v0.0.1 unless explicitly agreed. Report spec-vs-implementation conflicts before changing syntax.
 - **Static `README.md`:** Leave `README.md` evergreen; record changes in `CHANGELOG.md`.
 - **Licensing:** Strictly OSI-permissive and corporate-friendly (Apache-2.0, MIT, BSD-2/3-Clause, ISC, Zlib, Unlicense). Contributions are under Apache-2.0 (Section 5).
-- **Hygiene:** Keep changes scoped to the task. Never add personal names, emails, local home paths, hostnames, secrets, or AI meta-commentary to files or commit messages.
+- **Hygiene:** Keep changes scoped to the task. Never add personal names, local home paths, hostnames, secrets, or AI meta-commentary to files or commit messages. Email addresses are okay if you are comfortable with having them in the repo forever (otherwise use a noreply address).
 
 ## Build & Verify
 Requires **H** (`hlc`) and a C11 compiler (GCC or Clang).
