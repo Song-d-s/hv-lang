@@ -14,6 +14,7 @@
 <p>
   <a href="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml"><img src="https://github.com/hlangdev/hv-lang/actions/workflows/ci.yml/badge.svg" alt="CI" height="18" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" height="18" /></a>
+  <img alt="Views" src="https://raw.githubusercontent.com/hlangdev/.github/main/badges/views-hv-lang.svg" height="18" />
   <img alt="OS: FreeBSD" src="assets/badges/os-freebsd.svg" height="18" />
   <img alt="OS: Linux" src="assets/badges/os-linux.svg" height="18" />
   <img alt="OS: macOS" src="assets/badges/os-macos.svg" height="18" />
