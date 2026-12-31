@@ -122,6 +122,35 @@ static uint32_t hv_unpack_u32_le(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
+#define HV_SPAWN_DEFAULT_MAX_FILE_BYTES (512ULL * 1024ULL * 1024ULL)
+#define HV_SPAWN_DEFAULT_MAX_MEM_BYTES  (2048ULL * 1024ULL * 1024ULL)
+#define HV_SPAWN_DEFAULT_MAX_CPU_SECS   60ULL
+#define HV_SPAWN_DEFAULT_MAX_NOFILE     1024ULL
+#define HV_SPAWN_DEFAULT_MAX_PROCS      16ULL
+#define HV_SPAWN_DEFAULT_TIMEOUT_MS     120000ULL
+
+typedef struct HvSpawnLimits {
+    uint64_t max_file_bytes;
+    uint64_t max_mem_bytes;
+    uint64_t max_cpu_secs;
+    uint64_t max_nofile;
+    uint64_t max_procs;
+    uint64_t timeout_ms;
+} HvSpawnLimits;
+
+static int hv_parse_u64_strict(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0') return -1;
+    uint64_t val = 0;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return -1;
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return 0;
+}
+
 static int hv_parse_host_port(const char *bare, char *host, size_t host_cap, char *port, size_t port_cap) {
     if (!bare || bare[0] == '\0') return -1;
     if (bare[0] == '[') {
@@ -1920,8 +1949,106 @@ static char *hv_win_build_scrubbed_env(void) {
     return blk;
 }
 
+static int hv_win_read_env_u64(const char *name, uint64_t default_val, uint64_t *out) {
+    char buf[64];
+    DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
+    if (n == 0) {
+        if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+            *out = default_val;
+            return 0;
+        }
+        *out = default_val;
+        return 0;
+    }
+    if (n >= sizeof(buf)) return -1;
+    return hv_parse_u64_strict(buf, out);
+}
+
+static int hv_win_read_spawn_limits(HvSpawnLimits *lim) {
+    lim->max_file_bytes = HV_SPAWN_DEFAULT_MAX_FILE_BYTES;
+    lim->max_cpu_secs = HV_SPAWN_DEFAULT_MAX_CPU_SECS;
+    lim->max_nofile = HV_SPAWN_DEFAULT_MAX_NOFILE;
+    if (hv_win_read_env_u64("HV_SPAWN_MAX_MEM_BYTES", HV_SPAWN_DEFAULT_MAX_MEM_BYTES, &lim->max_mem_bytes) != 0) return -1;
+    if (hv_win_read_env_u64("HV_SPAWN_MAX_PROCS", HV_SPAWN_DEFAULT_MAX_PROCS, &lim->max_procs) != 0) return -1;
+    if (hv_win_read_env_u64("HV_SPAWN_TIMEOUT_MS", HV_SPAWN_DEFAULT_TIMEOUT_MS, &lim->timeout_ms) != 0) return -1;
+    return 0;
+}
+
+static int32_t hv_win_run_in_job_with_timeout(
+    const char *prog,
+    char *cmdline,
+    char *env_block,
+    const HvSpawnLimits *lim
+) {
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    if (!job) return -1;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+    memset(&jeli, 0, sizeof(jeli));
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (lim->max_mem_bytes > 0) {
+        SIZE_T mem_lim = (SIZE_T)lim->max_mem_bytes;
+        if ((uint64_t)mem_lim != lim->max_mem_bytes) mem_lim = (SIZE_T)HV_SPAWN_DEFAULT_MAX_MEM_BYTES;
+        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        jeli.JobMemoryLimit = mem_lim;
+    }
+    if (lim->max_procs > 0) {
+        DWORD proc_lim = (lim->max_procs > 0xFFFFFFFFULL) ? 0xFFFFFFFFUL : (DWORD)lim->max_procs;
+        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        jeli.BasicLimitInformation.ActiveProcessLimit = proc_lim;
+    }
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+        CloseHandle(job);
+        return -1;
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessA(prog, cmdline, NULL, NULL, FALSE, CREATE_SUSPENDED, env_block, NULL, &si, &pi);
+    if (!ok) {
+        CloseHandle(job);
+        return -1;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return -1;
+    }
+    if (ResumeThread(pi.hThread) == (DWORD)-1) {
+        TerminateJobObject(job, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return -1;
+    }
+    DWORD wait_ms = INFINITE;
+    if (lim->timeout_ms > 0) {
+        wait_ms = (lim->timeout_ms > 0xFFFFFFFEULL) ? 0xFFFFFFFEUL : (DWORD)lim->timeout_ms;
+    }
+    DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wr != WAIT_OBJECT_0) {
+        TerminateJobObject(job, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CloseHandle(job);
+        return -1;
+    }
+    DWORD code = 1;
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(job);
+    return (int32_t)code;
+}
+
 int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
     if (!prog || prog[0] == '\0') return -1;
+    HvSpawnLimits lim;
+    if (hv_win_read_spawn_limits(&lim) != 0) return -1;
     char cmdline[HV_MAX_PATH_LEN * 4];
     size_t cpos = 0;
     if (hv_win_append_quoted_arg(cmdline, sizeof(cmdline), &cpos, prog, strlen(prog)) != 0) return -1;
@@ -1932,26 +2059,15 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
     }
     char *env_block = hv_win_build_scrubbed_env();
     if (!env_block) return -1;
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-    BOOL ok = CreateProcessA(prog, cmdline, NULL, NULL, FALSE, 0, env_block, NULL, &si, &pi);
+    int32_t rc = hv_win_run_in_job_with_timeout(prog, cmdline, env_block, &lim);
     free(env_block);
-    if (!ok) {
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    (void)GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int32_t)code;
+    return rc;
 }
 
 int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_t packed_len) {
     if (!prog || prog[0] == '\0' || !packed || packed_len < 8) return -1;
+    HvSpawnLimits lim;
+    if (hv_win_read_spawn_limits(&lim) != 0) return -1;
     size_t off = 0;
     uint32_t argc = hv_unpack_u32_le(packed + off); off += 4;
     if (argc > 64) return -1;
@@ -2002,20 +2118,9 @@ int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_
         env_block = hv_win_build_scrubbed_env();
         if (!env_block) return -1;
     }
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-    BOOL ok = CreateProcessA(prog, cmdline, NULL, NULL, FALSE, 0, env_block, NULL, &si, &pi);
+    int32_t rc = hv_win_run_in_job_with_timeout(prog, cmdline, env_block, &lim);
     if (env_block) free(env_block);
-    if (!ok) return -1;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    (void)GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return (int32_t)code;
+    return rc;
 }
 
 int32_t hv_os_random_bytes(uint8_t *out_buf, uint32_t len) {
@@ -2052,6 +2157,7 @@ int32_t hv_os_load_broker_key(uint8_t out_seed[32]) {
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -4498,10 +4604,118 @@ int64_t hv_os_env_get(const char *name, uint8_t *out_buf, uint32_t max_len) {
     return (int64_t)len;
 }
 
-/* Direct fork + execve inside Broker (never invokes /bin/sh, scrubs HV_* env vars). */
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
+static int hv_posix_read_env_u64(const char *name, uint64_t default_val, uint64_t *out) {
+    const char *v = getenv(name);
+    if (!v || v[0] == '\0') {
+        *out = default_val;
+        return 0;
+    }
+    return hv_parse_u64_strict(v, out);
+}
+
+static int hv_posix_read_spawn_limits(HvSpawnLimits *lim) {
+    lim->max_procs = 0;
+    if (hv_posix_read_env_u64("HV_SPAWN_MAX_FILE_BYTES", HV_SPAWN_DEFAULT_MAX_FILE_BYTES, &lim->max_file_bytes) != 0) return -1;
+    if (hv_posix_read_env_u64("HV_SPAWN_MAX_MEM_BYTES", HV_SPAWN_DEFAULT_MAX_MEM_BYTES, &lim->max_mem_bytes) != 0) return -1;
+    if (hv_posix_read_env_u64("HV_SPAWN_MAX_CPU_SECS", HV_SPAWN_DEFAULT_MAX_CPU_SECS, &lim->max_cpu_secs) != 0) return -1;
+    if (hv_posix_read_env_u64("HV_SPAWN_MAX_NOFILE", HV_SPAWN_DEFAULT_MAX_NOFILE, &lim->max_nofile) != 0) return -1;
+    if (hv_posix_read_env_u64("HV_SPAWN_TIMEOUT_MS", HV_SPAWN_DEFAULT_TIMEOUT_MS, &lim->timeout_ms) != 0) return -1;
+    return 0;
+}
+
+static int hv_posix_apply_rlimit_cap(int resource, uint64_t cap) {
+    struct rlimit cur;
+    if (getrlimit(resource, &cur) != 0) return -1;
+    rlim_t target = (rlim_t)cap;
+    if ((uint64_t)target != cap) target = cur.rlim_max;
+    if (cur.rlim_max != RLIM_INFINITY && target > cur.rlim_max) target = cur.rlim_max;
+    if (cur.rlim_cur != RLIM_INFINITY && target > cur.rlim_cur) target = cur.rlim_cur;
+    struct rlimit next;
+    next.rlim_cur = target;
+    next.rlim_max = target;
+    return setrlimit(resource, &next);
+}
+
+static void hv_posix_close_broker_fds(void) {
+    if (g_hv_ipc.broker_fd >= 0) close(g_hv_ipc.broker_fd);
+    if (g_hv_ipc.target_fd >= 0) close(g_hv_ipc.target_fd);
+    if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
+    if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
+    if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
+    if (g_hv_ipc.ledger_sig_fd >= 0) close(g_hv_ipc.ledger_sig_fd);
+    if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
+    if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
+}
+
+static int hv_posix_apply_spawn_limits(const HvSpawnLimits *lim) {
+    /* Isolate child in its own process group so timeout kills grandchildren cleanly. */
+    (void)setpgid(0, 0);
+#if defined(__linux__)
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+#endif
+    /* Always forbid core dumps from untrusted child processes. */
+    if (hv_posix_apply_rlimit_cap(RLIMIT_CORE, 0) != 0) return -1;
+    if (lim->max_file_bytes > 0) {
+        if (hv_posix_apply_rlimit_cap(RLIMIT_FSIZE, lim->max_file_bytes) != 0) return -1;
+    }
+#if !defined(__APPLE__) && defined(RLIMIT_AS)
+    if (lim->max_mem_bytes > 0) {
+        if (hv_posix_apply_rlimit_cap(RLIMIT_AS, lim->max_mem_bytes) != 0) return -1;
+    }
+#endif
+    if (lim->max_cpu_secs > 0) {
+        if (hv_posix_apply_rlimit_cap(RLIMIT_CPU, lim->max_cpu_secs) != 0) return -1;
+    }
+    if (lim->max_nofile > 0) {
+        if (hv_posix_apply_rlimit_cap(RLIMIT_NOFILE, lim->max_nofile) != 0) return -1;
+    }
+    return 0;
+}
+
+static int32_t hv_posix_wait_child_with_timeout(pid_t pid, uint64_t timeout_ms) {
+    if (timeout_ms == 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return -1;
+        }
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    uint64_t start_ns = hv_os_monotonic_ns();
+    uint64_t limit_ns = (timeout_ms > (UINT64_MAX / 1000000ULL)) ? UINT64_MAX : (timeout_ms * 1000000ULL);
+    uint32_t sleep_ms = 1;
+    int killed = 0;
+    for (;;) {
+        int status = 0;
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            if (killed) return -1;
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        uint64_t now_ns = hv_os_monotonic_ns();
+        if (!killed && now_ns >= start_ns && (now_ns - start_ns) >= limit_ns) {
+            killed = 1;
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            sleep_ms = 1;
+        }
+        hv_os_sleep_ms(sleep_ms);
+        if (sleep_ms < 10) sleep_ms += 2;
+    }
+}
+#endif
+
+/* Direct fork + execve inside Broker (never invokes /bin/sh, scrubs HV_* env vars,
+ * closes Broker FDs, enforces NO_NEW_PRIVS, rlimits, and process-group timeout). */
 int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     if (!prog || prog[0] != '/') return -1;
+    HvSpawnLimits lim;
+    if (hv_posix_read_spawn_limits(&lim) != 0) return -1;
     size_t ec = 0;
     while (environ && environ[ec] != NULL) ec++;
     char **scrubbed_env = (char **)malloc((ec + 1) * sizeof(char *));
@@ -4519,15 +4733,8 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
         return -1;
     }
     if (pid == 0) {
-        /* Explicitly close all Broker-private descriptors before execve. */
-        if (g_hv_ipc.broker_fd >= 0) close(g_hv_ipc.broker_fd);
-        if (g_hv_ipc.target_fd >= 0) close(g_hv_ipc.target_fd);
-        if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
-        if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
-        if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
-        if (g_hv_ipc.ledger_sig_fd >= 0) close(g_hv_ipc.ledger_sig_fd);
-        if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
-        if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
+        hv_posix_close_broker_fds();
+        if (hv_posix_apply_spawn_limits(&lim) != 0) _exit(126);
         char *argv_exec[3];
         argv_exec[0] = (char *)prog;
         argv_exec[1] = (arg1 && arg1[0] != '\0') ? (char *)arg1 : NULL;
@@ -4536,22 +4743,20 @@ int32_t hv_os_spawn_exec(const char *prog, const char *arg1) {
         _exit(127);
     }
     free(scrubbed_env);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
+    return hv_posix_wait_child_with_timeout(pid, lim.timeout_ms);
 #else
     (void)prog; (void)arg1;
     return -1;
 #endif
 }
 
-/* Direct fork + execve inside Broker with packed multi-arg argv and scrubbed/explicit envp. */
+/* Direct fork + execve inside Broker with packed multi-arg argv, scrubbed/explicit envp,
+ * NO_NEW_PRIVS, rlimits, and process-group wall-clock timeout. */
 int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_t packed_len) {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__APPLE__)
     if (!prog || prog[0] != '/' || !packed || packed_len < 8) return -1;
+    HvSpawnLimits lim;
+    if (hv_posix_read_spawn_limits(&lim) != 0) return -1;
     size_t off = 0;
     uint32_t argc = hv_unpack_u32_le(packed + off); off += 4;
     if (argc > 64) return -1;
@@ -4620,26 +4825,15 @@ int32_t hv_os_spawn_exec_packed(const char *prog, const uint8_t *packed, uint32_
         goto fail;
     }
     if (pid == 0) {
-        if (g_hv_ipc.broker_fd >= 0) close(g_hv_ipc.broker_fd);
-        if (g_hv_ipc.target_fd >= 0) close(g_hv_ipc.target_fd);
-        if (g_hv_ipc.tty_fd >= 0) close(g_hv_ipc.tty_fd);
-        if (g_hv_ipc.hid_fd >= 0) close(g_hv_ipc.hid_fd);
-        if (g_hv_ipc.ledger_fd >= 0) close(g_hv_ipc.ledger_fd);
-        if (g_hv_ipc.ledger_sig_fd >= 0) close(g_hv_ipc.ledger_sig_fd);
-        if (g_hv_host_rx_fd >= 0) close(g_hv_host_rx_fd);
-        if (g_hv_host_tx_fd >= 0) close(g_hv_host_tx_fd);
+        hv_posix_close_broker_fds();
+        if (hv_posix_apply_spawn_limits(&lim) != 0) _exit(126);
         execve(prog, argv_bufs, child_env);
         _exit(127);
     }
     if (scrubbed_env) free(scrubbed_env);
     for (uint32_t k = 0; k < argc; k++) free(argv_bufs[k + 1]);
     for (uint32_t k = 0; k < envc; k++) free(env_bufs[k]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
+    return hv_posix_wait_child_with_timeout(pid, lim.timeout_ms);
 
 fail:
     for (uint32_t k = 0; k < argc; k++) { if (argv_bufs[k + 1]) free(argv_bufs[k + 1]); }

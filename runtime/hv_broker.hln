@@ -21,6 +21,7 @@ type IpcResp = ipc.IpcResp
 struct StagedFileSlot
   used: U8
   op_kind: U8
+  file_bytes: U64
   rel_name: StaticArray[U8, 256]
   stage_name: StaticArray[U8, 256]
 end
@@ -34,8 +35,14 @@ struct ActiveIntent
   dir_fd: I32
   degraded_caps: U32
   egress_bytes: U32
+  staged_bytes: U64
   committed: U8
   staged: StaticArray[StagedFileSlot, 32]
+end
+
+@[nogc]
+def max_staged_bytes_per_intent() -> U64
+  64 * 1024 * 1024
 end
 
 struct BrokerFidoCred
@@ -320,9 +327,15 @@ def alloc_staged_slot(slot: Ptr[ActiveIntent], rel_name: Ptr[U8]) -> Usize
   if existing < 32
     if slot.staged[existing].op_kind == 1 and slot.dir_fd >= 0
       _ = ipc.hv_os_discard_staged(slot.dir_fd, &slot.staged[existing].stage_name[0])
+      if slot.staged_bytes >= slot.staged[existing].file_bytes
+        slot.staged_bytes -= slot.staged[existing].file_bytes
+      else
+        slot.staged_bytes = 0
+      end
     end
     slot.staged[existing].used = 0
     slot.staged[existing].op_kind = 0
+    slot.staged[existing].file_bytes = 0
     slot.staged[existing].stage_name[0] = 0
     return existing
   end
@@ -339,6 +352,7 @@ end
 @[nogc]
 def discard_all_staged(slot: Ptr[ActiveIntent]) -> Void
   if slot.dir_fd < 0
+    slot.staged_bytes = 0
     return
   end
   s: Usize = 0
@@ -349,14 +363,17 @@ def discard_all_staged(slot: Ptr[ActiveIntent]) -> Void
       end
       slot.staged[s].used = 0
       slot.staged[s].op_kind = 0
+      slot.staged[s].file_bytes = 0
     end
     s += 1
   end
+  slot.staged_bytes = 0
 end
 
 @[nogc]
 def promote_all_staged(slot: Ptr[ActiveIntent]) -> Bool
   if slot.dir_fd < 0
+    slot.staged_bytes = 0
     return true
   end
   s: Usize = 0
@@ -375,9 +392,11 @@ def promote_all_staged(slot: Ptr[ActiveIntent]) -> Bool
       end
       slot.staged[s].used = 0
       slot.staged[s].op_kind = 0
+      slot.staged[s].file_bytes = 0
     end
     s += 1
   end
+  slot.staged_bytes = 0
   true
 end
 
@@ -1076,9 +1095,15 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           else
             clen = req.data_len.to_usize
             is_final = ((req.flags & 4) != 0)
-            if clen > 65536 or clen > shm_cap or (stream.transferred + clen.to_u64) > (16 * 1024 * 1024)
+            slot_lim = &intents[stream.intent_idx]
+            new_file_total = stream.transferred + clen.to_u64
+            max_intent_bytes = max_staged_bytes_per_intent()
+            if clen > 65536 or clen > shm_cap or new_file_total > (16 * 1024 * 1024) or slot_lim.staged_bytes > max_intent_bytes or new_file_total > (max_intent_bytes - slot_lim.staged_bytes)
               abort_active_stream(&stream, intents)
-              resp.err_code = hvt.HvErr.invalid_argument.to_u16
+              resp.err_code = hvt.HvErr.budget_exceeded.to_u16
+              if clen > 65536 or clen > shm_cap or new_file_total > (16 * 1024 * 1024)
+                resp.err_code = hvt.HvErr.invalid_argument.to_u16
+              end
               _ = ipc.hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
             else
               if clen > 0
@@ -1109,11 +1134,14 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                     _ = ipc.hv_os_discard_staged(slot_w.dir_fd, &slot_w.staged[fidx_w].stage_name[0])
                     slot_w.staged[fidx_w].used = 0
                     slot_w.staged[fidx_w].op_kind = 0
+                    slot_w.staged[fidx_w].file_bytes = 0
                     resp.err_code = hvt.HvErr.io_error.to_u16
                     ledger_append_hash(ledger, &ledger_len, &ledger_meta, stream.cid, last_cid, slot_w.intent_id, stream.dca_state, stream.orig, hvt.CommitStatus.denied, stream.pc_q8, stream.res_q8, ent_delta_w, stream.hash_chain)
                   else
                     slot_w.staged[fidx_w].used = 1
                     slot_w.staged[fidx_w].op_kind = 1
+                    slot_w.staged[fidx_w].file_bytes = stream.transferred
+                    slot_w.staged_bytes += stream.transferred
                     ledger_append_hash(ledger, &ledger_len, &ledger_meta, stream.cid, last_cid, slot_w.intent_id, stream.dca_state, stream.orig, hvt.CommitStatus.staged, stream.pc_q8, stream.res_q8, ent_delta_w, stream.hash_chain)
                     ent_ok_w = true
                     if slot_w.desc.max_entropy_delta_q8 > 0 and ent_delta_w > slot_w.desc.max_entropy_delta_q8
@@ -1511,6 +1539,13 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
 
                     if fslot_idx >= 32
                       resp.err_code = hvt.HvErr.io_error.to_u16
+                    elsif slot.staged_bytes > max_staged_bytes_per_intent() or data_len.to_u64 > (max_staged_bytes_per_intent() - slot.staged_bytes)
+                      slot.dca_state = next_st
+                      slot.op_count += 1
+                      resp.dca_state = slot.dca_state
+                      resp.err_code = hvt.HvErr.budget_exceeded.to_u16
+                      ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig, hvt.CommitStatus.denied, eff_pc, eff_res, 0, payload_sl)
+                      last_cid = cid
                     elsif (req.flags & 2) != 0
                       # Streaming multi-chunk staged write (continues via IpcOp.stream_write_next).
                       sfd = ipc.hv_os_stage_begin(
@@ -1590,6 +1625,8 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                       else
                         slot.staged[fslot_idx].used = 1
                         slot.staged[fslot_idx].op_kind = 1
+                        slot.staged[fslot_idx].file_bytes = data_len.to_u64
+                        slot.staged_bytes += data_len.to_u64
                         ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig, hvt.CommitStatus.staged, eff_pc, eff_res, ent_delta, payload_sl)
 
                         # Fire Event.entropy_spike if delta exceeds envelope threshold.
@@ -1641,8 +1678,14 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                           ex_s = find_staged_slot(slot, &rel_tmp[0])
                           if ex_s < 32 and slot.staged[ex_s].op_kind == 1
                             _ = ipc.hv_os_discard_staged(slot.dir_fd, &slot.staged[ex_s].stage_name[0])
+                            if slot.staged_bytes >= slot.staged[ex_s].file_bytes
+                              slot.staged_bytes -= slot.staged[ex_s].file_bytes
+                            else
+                              slot.staged_bytes = 0
+                            end
                             slot.staged[ex_s].used = 0
                             slot.staged[ex_s].op_kind = 0
+                            slot.staged[ex_s].file_bytes = 0
                             resp.err_code = hvt.HvErr.ok.to_u16
                             ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig, hvt.CommitStatus.staged, eff_pc, eff_res, 0, ipc.hv_os_make_slice_u8(&priv_path[0], path_len))
                           else

@@ -623,4 +623,95 @@ if [ -e "$WORK/outside/pwn.txt" ] || [ ! -f "$WORK/outside/secret.txt" ]; then
   exit 1
 fi
 echo "PASS [10/10] Intermediate directory symlink escape BLOCKED across read/write/stat/list_dir/delete"
-echo "ALL 10/10 ADVERSARIAL SECURITY TESTS PASSED"
+
+# 11. Process.spawn resource limits (RLIMIT_FSIZE, RLIMIT_AS, RLIMIT_CORE=0, NoNewPrivs, timeout, fail-closed env)
+cat > "$WORK/check_limits.sh" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+  priv_and_core)
+    if [ -r /proc/self/status ]; then
+      grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || exit 11
+    fi
+    c=$(ulimit -c)
+    [ "$c" = "0" ] || exit 12
+    v=$(ulimit -v)
+    [ "$v" = "65536" ] || exit 13
+    ;;
+  bomb_file)
+    exec dd if=/dev/zero of="$2" bs=65536 count=40 2>/dev/null
+    ;;
+  hang)
+    /bin/sleep 10 &
+    wait
+    ;;
+  marker)
+    echo "RAN" > "$2"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+chmod +x "$WORK/check_limits.sh"
+for entry in "priv_and_core:unused" "bomb_file:$WORK/bomb.out" "hang:unused" "marker:$WORK/should_not_exist"; do
+  mode="${entry%%:*}"
+  arg="${entry#*:}"
+  cat > "$WORK/spawn_${mode}.hlv" <<EOF
+import "std/hv" as hv
+
+def run_check() -> Result[I32, HvErr]
+  with_intent(
+    label: "spawn_limits_${mode}",
+    caps: [Cap.process_spawn],
+    mode: EffectMode.immediate,
+    max_ops: 1,
+    auth: CausalAuth.delegated
+  ) do |ctx|
+    args = [ "$WORK/check_limits.sh", "${mode}", "${arg}" ]
+    rc = Process.spawn_argv(ctx, "/bin/sh", args)?
+    return Result[I32, HvErr].ok(rc)
+  end
+end
+
+def main() -> I32
+  match run_check()
+  when .ok(rc)
+    rc
+  when .err(e)
+    if e == HvErr.exec_failed
+      return 17
+    end
+    e.to_i32 + 100
+  end
+end
+EOF
+  "$HVC" build "$WORK/spawn_${mode}.hlv" -o "$WORK/spawn_${mode}_bin"
+done
+HV_SPAWN_MAX_MEM_BYTES=67108864 "$WORK/spawn_priv_and_core_bin"
+set +e
+HV_SPAWN_MAX_FILE_BYTES=1048576 "$WORK/spawn_bomb_file_bin"
+RC_BOMB=$?
+HV_SPAWN_TIMEOUT_MS=250 "$WORK/spawn_hang_bin"
+RC_HANG=$?
+HV_SPAWN_MAX_FILE_BYTES=notanumber "$WORK/spawn_marker_bin"
+RC_BADENV=$?
+set -e
+if [ "$RC_BOMB" -ne 17 ]; then
+  echo "FAIL: bomb_file expected exec_failed(17), got $RC_BOMB"
+  exit 1
+fi
+if [ -f "$WORK/bomb.out" ] && [ "$(wc -c < "$WORK/bomb.out")" -gt 1048576 ]; then
+  echo "FAIL: bomb_file exceeded RLIMIT_FSIZE cap!"
+  exit 1
+fi
+if [ "$RC_HANG" -ne 17 ]; then
+  echo "FAIL: hang expected exec_failed(17) on timeout, got $RC_HANG"
+  exit 1
+fi
+if [ "$RC_BADENV" -ne 17 ] || [ -e "$WORK/should_not_exist" ]; then
+  echo "FAIL: malformed HV_SPAWN_MAX_FILE_BYTES did not fail closed (rc=$RC_BADENV)"
+  exit 1
+fi
+echo "PASS [11/11] Process.spawn enforces NoNewPrivs, RLIMIT_CORE=0, RLIMIT_AS, RLIMIT_FSIZE, timeout kill, and fail-closed HV_SPAWN_*"
+echo "ALL 11 ADVERSARIAL SECURITY TESTS PASSED"
