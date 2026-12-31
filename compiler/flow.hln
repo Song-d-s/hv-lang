@@ -2343,32 +2343,7 @@ def analyze_program(prog: par.HvProgram, policy_strict: Bool, allow_trusted_ffi:
 end
 
 def json_escape_str(s: String) -> String
-  out = Array[U8].new()
-  p = s.cstr
-  i: Usize = 0
-  while i < s.len
-    c = p[i]
-    if c == 34
-      out.push(92)
-      out.push(34)
-    elsif c == 92
-      out.push(92)
-      out.push(92)
-    elsif c == 10
-      out.push(92)
-      out.push(110)
-    elsif c == 13
-      out.push(92)
-      out.push(114)
-    elsif c == 9
-      out.push(92)
-      out.push(116)
-    else
-      out.push(c)
-    end
-    i += 1
-  end
-  out.as_slice.to_string
+  bcg.json_escape_str(s)
 end
 
 def print_check_json(entry: String, parse_errors: Array[String], res: FlowResult?) -> Void

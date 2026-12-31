@@ -1215,6 +1215,50 @@ def fmt_q8_i16(v: I16) -> String
   "#{sign}#{w}.#{f}"
 end
 
+def json_escape_str(s: String) -> String
+  out = Array[U8].new()
+  p = s.cstr
+  hex_str = "0123456789abcdef"
+  hp = hex_str.cstr
+  i: Usize = 0
+  while i < s.len
+    c = p[i]
+    if c == 34
+      out.push(92)
+      out.push(34)
+    elsif c == 92
+      out.push(92)
+      out.push(92)
+    elsif c == 8
+      out.push(92)
+      out.push(98)
+    elsif c == 12
+      out.push(92)
+      out.push(102)
+    elsif c == 10
+      out.push(92)
+      out.push(110)
+    elsif c == 13
+      out.push(92)
+      out.push(114)
+    elsif c == 9
+      out.push(92)
+      out.push(116)
+    elsif c < 32
+      out.push(92)
+      out.push(117)
+      out.push(48)
+      out.push(48)
+      out.push(hp[((c >> 4) & 0x0F).to_usize])
+      out.push(hp[(c & 0x0F).to_usize])
+    else
+      out.push(c)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
 # Inspect and cryptographically verify an HV_LEDGER_OUT (.hvlg) audit log and optional
 # signed Broker checkpoint (.sig / HVCP). Exits 126 on corruption, tamper, or pubkey mismatch.
 def inspect_ledger_file(
@@ -1363,31 +1407,8 @@ def inspect_ledger_file(
   end
 
   if json_out
-    esc_path_b = Array[U8].new()
-    pp = path.cstr
-    epi: Usize = 0
-    while epi < path.len
-      ch = pp[epi]
-      if ch == 34 or ch == 92
-        esc_path_b.push(92)
-        esc_path_b.push(ch)
-      elsif ch == 10
-        esc_path_b.push(92)
-        esc_path_b.push(110)
-      elsif ch == 13
-        esc_path_b.push(92)
-        esc_path_b.push(114)
-      elsif ch == 9
-        esc_path_b.push(92)
-        esc_path_b.push(116)
-      else
-        esc_path_b.push(ch)
-      end
-      epi += 1
-    end
-    esc_path = esc_path_b.as_slice.to_string
     puts("{")
-    puts("  \"file\": \"#{esc_path}\",")
+    puts("  \"file\": \"#{json_escape_str(path)}\",")
     puts("  \"version\": #{ver_n},")
     puts("  \"count\": #{count},")
     puts("  \"first_cid\": #{first_cid},")

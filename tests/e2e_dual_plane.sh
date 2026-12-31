@@ -2893,5 +2893,784 @@ HV_FIDO_RP_ID="$LONG_RP" \
 rm -rf /tmp/hv_e2e37
 echo "E2E37_AUDIT_REGRESSIONS_OK"
 
+echo "=== E2E 38: Nested with_intent error paths, policy revocations, mismatched intent_id, >8 cycles, and interrupted streaming writes ==="
+rm -rf /tmp/hv_e2e38
+mkdir -p /tmp/hv_e2e38/outer /tmp/hv_e2e38/inner
+printf 'ok-data' > /tmp/hv_e2e38/inner/existing.txt
+
+assert_no_stages_38() {
+  local cnt
+  cnt=$(find /tmp/hv_e2e38/outer /tmp/hv_e2e38/inner -maxdepth 2 -name '.hv_stage.*' | wc -l)
+  if [ "$cnt" -ne 0 ]; then
+    echo "FAIL: leaked $cnt .hv_stage.* file(s) ($1):"
+    find /tmp/hv_e2e38/outer /tmp/hv_e2e38/inner -maxdepth 2 -name '.hv_stage.*'
+    exit 1
+  fi
+}
+
+# 1. Early errors inside nested staged with_intent (both propagating out of both scopes
+#    and caught after inner helper returns Err while outer commits cleanly).
+cat > /tmp/hv_e2e38/nested_early_err.hlv <<'EOF'
+def run_propagate() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_prop",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_prop.txt", "outer-staged")?
+    with_intent(
+      label: "inner_prop",
+      caps: [Cap.fs_read, Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/inner_prop.txt", "inner-staged")?
+      _ = Fs.read(inner_ctx, "/tmp/hv_e2e38/inner/missing.txt")?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def inner_fail_helper() -> Result[Unit, HvErr]
+  with_intent(
+    label: "inner_caught",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/inner/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |inner_ctx|
+    Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/inner_caught.txt", "must-rollback")?
+    _ = Fs.read(inner_ctx, "/tmp/hv_e2e38/inner/missing.txt")?
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_caught() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_keep",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_kept.txt", "kept")?
+    ir = inner_fail_helper()
+    match ir
+    when .err(e)
+      if e != HvErr.io_error
+        return Result[Unit, HvErr].err(e)
+      end
+    when .ok(_)
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_propagate()
+  when .err(e)
+    if e != HvErr.io_error
+      puts("PROP_WRONG_ERR=#{e.to_u16}")
+      return 1
+    end
+  when .ok(_)
+    puts("PROP_UNEXPECTED_OK")
+    return 1
+  end
+  match run_caught()
+  when .ok(_)
+    puts("NESTED_EARLY_ERR_OK")
+    0
+  when .err(e)
+    puts("CAUGHT_ERR=#{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e38/nested_early_err.hlv -o /tmp/hv_e2e38/nested_early_err
+/tmp/hv_e2e38/nested_early_err | grep -q "NESTED_EARLY_ERR_OK"
+if [ -e /tmp/hv_e2e38/outer/outer_prop.txt ] || [ -e /tmp/hv_e2e38/inner/inner_prop.txt ] || [ -e /tmp/hv_e2e38/inner/inner_caught.txt ]; then
+  echo "FAIL: early error inside nested staged with_intent committed file(s)"
+  exit 1
+fi
+grep -q "^kept$" /tmp/hv_e2e38/outer/outer_kept.txt
+assert_no_stages_38 "early_err"
+
+# 2a. Nested staged with_intent: Event.entropy_spike -> Action.revoke
+cat > /tmp/hv_e2e38/nested_revoke.hlv <<'EOF'
+meta RevokeWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "nested entropy revoke")
+  end
+end
+
+def make_hi_ent(n: Usize) -> Array[U8]
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < n
+    buf.push((((i * 73) ^ (i >> 3) ^ 0x5A) & 0xFF).to_u8)
+    i += 1
+  end
+  buf
+end
+
+def run_revoke() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_rev",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_rev.txt", "outer-rev")?
+    with_intent(
+      label: "inner_rev",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      max_entropy_delta: 2.5,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/inner_rev_ok.txt", "aaaa")?
+      hi = make_hi_ent(512)
+      Fs.write_bytes(inner_ctx, "/tmp/hv_e2e38/inner/inner_rev_hi.bin", hi.as_slice)?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_revoke()
+  when .err(e)
+    if e == HvErr.revoked
+      puts("NESTED_REVOKE_OK")
+      return 0
+    end
+    puts("REV_ERR=#{e.to_u16}")
+    1
+  when .ok(_)
+    puts("REV_UNEXPECTED_OK")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e38/nested_revoke.hlv -o /tmp/hv_e2e38/nested_revoke
+/tmp/hv_e2e38/nested_revoke | grep -q "NESTED_REVOKE_OK"
+if [ -e /tmp/hv_e2e38/outer/outer_rev.txt ] || [ -e /tmp/hv_e2e38/inner/inner_rev_ok.txt ] || [ -e /tmp/hv_e2e38/inner/inner_rev_hi.bin ]; then
+  echo "FAIL: nested Action.revoke committed staged file(s)"
+  exit 1
+fi
+assert_no_stages_38 "nested_revoke"
+
+# 2b. Nested staged with_intent: Event.entropy_spike -> Action.degrade discards only the rejected shadow file
+#     (both single-shot fs_write and chunked streaming fs_write_bytes).
+cat > /tmp/hv_e2e38/nested_degrade.hlv <<'EOF'
+meta DegradeWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.degrade(Cap.fs_write)
+  end
+end
+
+def make_hi_single() -> Array[U8]
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 512
+    buf.push((((i * 73) ^ (i >> 3) ^ 0x5A) & 0xFF).to_u8)
+    i += 1
+  end
+  buf
+end
+
+def make_hi_stream() -> Array[U8]
+  buf = Array[U8].new()
+  i: Usize = 0
+  while i < 196608
+    if i >= 140000 and i < 141024
+      buf.push((((i * 73) ^ (i >> 3) ^ 0x5A) & 0xFF).to_u8)
+    else
+      buf.push(65)
+    end
+    i += 1
+  end
+  buf
+end
+
+def run_degrade_single() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_deg_s",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_deg_s.txt", "ok-outer-s")?
+    with_intent(
+      label: "inner_deg_s",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      max_entropy_delta: 2.5,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/keep_deg_s.txt", "aaaaaaaa")?
+      hi = make_hi_single()
+      wr = Fs.write_bytes(inner_ctx, "/tmp/hv_e2e38/inner/bad_deg_s.bin", hi.as_slice)
+      match wr
+      when .err(e)
+        if e != HvErr.cap_denied
+          return Result[Unit, HvErr].err(e)
+        end
+      when .ok(_)
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_degrade_stream() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_deg_st",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_deg_st.txt", "ok-outer-st")?
+    with_intent(
+      label: "inner_deg_st",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      max_entropy_delta: 2.5,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/keep_deg_st.txt", "bbbbbbbb")?
+      hi = make_hi_stream()
+      wr = Fs.write_bytes(inner_ctx, "/tmp/hv_e2e38/inner/bad_deg_st.bin", hi.as_slice)
+      match wr
+      when .err(e)
+        if e != HvErr.cap_denied
+          return Result[Unit, HvErr].err(e)
+        end
+      when .ok(_)
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_degrade_single()
+  when .err(e)
+    puts("DEG_S_ERR=#{e.to_u16}")
+    return 1
+  when .ok(_)
+  end
+  match run_degrade_stream()
+  when .err(e)
+    puts("DEG_ST_ERR=#{e.to_u16}")
+    return 1
+  when .ok(_)
+    puts("NESTED_DEGRADE_CLEANUP_OK")
+    0
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e38/nested_degrade.hlv -o /tmp/hv_e2e38/nested_degrade
+/tmp/hv_e2e38/nested_degrade | grep -q "NESTED_DEGRADE_CLEANUP_OK"
+grep -q "^aaaaaaaa$" /tmp/hv_e2e38/inner/keep_deg_s.txt
+grep -q "^bbbbbbbb$" /tmp/hv_e2e38/inner/keep_deg_st.txt
+if [ -e /tmp/hv_e2e38/inner/bad_deg_s.bin ] || [ -e /tmp/hv_e2e38/inner/bad_deg_st.bin ]; then
+  echo "FAIL: entropy_spike Action.degrade left blocked write staged and promoted it"
+  exit 1
+fi
+assert_no_stages_38 "nested_degrade"
+
+# 2c. Nested staged with_intent: Event.entropy_spike -> Action.abort cleans up BOTH outer and inner staged files
+cat > /tmp/hv_e2e38/nested_abort.hlv <<'EOF'
+meta AbortWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.abort("nested entropy abort")
+  end
+end
+
+def run_abort() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_ab",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/outer_ab.txt", "outer-ab")?
+    with_intent(
+      label: "inner_ab",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      max_entropy_delta: 2.5,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/inner_ab.txt", "inner-ab")?
+      buf = Array[U8].new()
+      i: Usize = 0
+      while i < 512
+        buf.push((((i * 73) ^ (i >> 3) ^ 0x5A) & 0xFF).to_u8)
+        i += 1
+      end
+      Fs.write_bytes(inner_ctx, "/tmp/hv_e2e38/inner/inner_ab_hi.bin", buf.as_slice)?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_abort()
+  when .ok(_)
+    0
+  when .err(_)
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e38/nested_abort.hlv -o /tmp/hv_e2e38/nested_abort
+set +e
+/tmp/hv_e2e38/nested_abort >/dev/null 2>&1
+AB_RC=$?
+set -e
+if [ "$AB_RC" -ne 137 ]; then
+  echo "FAIL: nested Action.abort expected SIGKILL (137), got $AB_RC"
+  exit 1
+fi
+if [ -e /tmp/hv_e2e38/outer/outer_ab.txt ] || [ -e /tmp/hv_e2e38/inner/inner_ab.txt ] || [ -e /tmp/hv_e2e38/inner/inner_ab_hi.bin ]; then
+  echo "FAIL: nested Action.abort committed staged file(s)"
+  exit 1
+fi
+assert_no_stages_38 "nested_abort"
+
+# 3. Mismatched ctx / wrong intent_id checks on capability ops, commit_intent, exit_intent,
+#    and Event.intent_violation -> Action.revoke discarding inner staged files.
+cat > /tmp/hv_e2e38/nested_mismatch.hlv <<'EOF'
+import "runtime/hv_ipc" as ipc
+
+meta RevokeOnViolation
+  on Event.intent_violation(cid, intent_id, dca_state) do |ev|
+    return Action.revoke(ev.cid, reason: "mismatched intent_id")
+  end
+end
+
+def send_raw(op: U16, intent_id: U32, call_site: U16, flags: U32, path_len: U32, data_len: U32) -> U16
+  req = ipc.IpcReq.zero()
+  req.op = op
+  req.intent_id = intent_id
+  req.call_site_id = call_site
+  req.flags = flags
+  req.path_len = path_len
+  req.data_len = data_len
+  resp = ipc.IpcResp.zero()
+  if ipc.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[ipc.IpcReq]().to_u32) != 0
+    return 0xFFFF
+  end
+  if ipc.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[ipc.IpcResp]().to_u32) != 0
+    return 0xFFFF
+  end
+  resp.err_code
+end
+
+def run_mismatch() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_mm",
+    caps: [Cap.fs_read, Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 8,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    with_intent(
+      label: "inner_mm",
+      caps: [Cap.fs_read, Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 8,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/iv_stage.txt", "must-discard")?
+      # Wrong intent_id on fs_read -> intent_violation + Action.revoke discards iv_stage.txt
+      rc_r = send_raw(ipc.IpcOp.fs_read.to_u16, outer_ctx.intent_id, 1, 0, 10, 0)
+      if rc_r != HvErr.intent_violation.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Wrong intent_id on fs_write -> intent_violation
+      rc_w = send_raw(ipc.IpcOp.fs_write.to_u16, outer_ctx.intent_id, 1, 0, 10, 0)
+      if rc_w != HvErr.intent_violation.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Wrong intent_id on commit_intent -> intent_violation (both direct HV call and raw IPC)
+      cr = commit_intent(outer_ctx)
+      match cr
+      when .err(e)
+        if e != HvErr.intent_violation
+          return Result[Unit, HvErr].err(e)
+        end
+      when .ok(_)
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Wrong intent_id on exit_intent -> intent_violation without popping inner
+      rc_x = send_raw(ipc.IpcOp.exit_intent.to_u16, outer_ctx.intent_id, 0, 1, 0, 0)
+      if rc_x != HvErr.intent_violation.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Confirm inner is still active at top of stack
+      got = Fs.read(inner_ctx, "/tmp/hv_e2e38/inner/existing.txt")?
+      if got != "ok-data"
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_mismatch()
+  when .ok(_)
+    puts("NESTED_MISMATCH_OK")
+    0
+  when .err(e)
+    puts("MISMATCH_ERR=#{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build --allow-trusted-ffi /tmp/hv_e2e38/nested_mismatch.hlv -o /tmp/hv_e2e38/nested_mismatch
+/tmp/hv_e2e38/nested_mismatch | grep -q "NESTED_MISMATCH_OK"
+if [ -e /tmp/hv_e2e38/inner/iv_stage.txt ]; then
+  echo "FAIL: Event.intent_violation Action.revoke did not discard staged file"
+  exit 1
+fi
+assert_no_stages_38 "nested_mismatch"
+
+# 4. Repeated enter/fail/exit cycles (> 8 total; 24 nested cycles = 48 enter/fail/exit pairs)
+#    under a tight fd limit to verify neither active_depth nor dir_fd leaks.
+cat > /tmp/hv_e2e38/nested_cycles.hlv <<'EOF'
+def fail_nested_once() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_cyc",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/cyc_o.txt", "o")?
+    with_intent(
+      label: "inner_cyc",
+      caps: [Cap.fs_read, Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/cyc_i.txt", "i")?
+      _ = Fs.read(inner_ctx, "/tmp/hv_e2e38/inner/missing.txt")?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def succeed_nested_final() -> Result[Unit, HvErr]
+  with_intent(
+    label: "outer_fin",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |outer_ctx|
+    Fs.write(outer_ctx, "/tmp/hv_e2e38/outer/fin_o.txt", "done-o")?
+    with_intent(
+      label: "inner_fin",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |inner_ctx|
+      Fs.write(inner_ctx, "/tmp/hv_e2e38/inner/fin_i.txt", "done-i")?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_cycles() -> Result[Unit, HvErr]
+  k: I32 = 0
+  while k < 24
+    r = fail_nested_once()
+    match r
+    when .err(e)
+      if e != HvErr.io_error
+        return Result[Unit, HvErr].err(e)
+      end
+    when .ok(_)
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+    k += 1
+  end
+  succeed_nested_final()?
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_cycles()
+  when .ok(_)
+    puts("NESTED_CYCLES_24_OK")
+    0
+  when .err(e)
+    puts("CYCLE_ERR=#{e.to_u16}")
+    1
+  end
+end
+EOF
+"$HVC" build /tmp/hv_e2e38/nested_cycles.hlv -o /tmp/hv_e2e38/nested_cycles
+(ulimit -n 64 && /tmp/hv_e2e38/nested_cycles) | grep -q "NESTED_CYCLES_24_OK"
+if [ -e /tmp/hv_e2e38/outer/cyc_o.txt ] || [ -e /tmp/hv_e2e38/inner/cyc_i.txt ]; then
+  echo "FAIL: failing nested cycles committed staged file(s)"
+  exit 1
+fi
+grep -q "^done-o$" /tmp/hv_e2e38/outer/fin_o.txt
+grep -q "^done-i$" /tmp/hv_e2e38/inner/fin_i.txt
+assert_no_stages_38 "nested_cycles"
+
+# 5. Streaming Fs.write interrupted by nested unclean exit, nested clean exit,
+#    mismatched stream_write_next intent_id, and entropy_spike Action.revoke.
+cat > /tmp/hv_e2e38/nested_stream_abort.hlv <<'EOF'
+import "runtime/hv_ipc" as ipc
+
+meta StreamRevokeWarden
+  on Event.entropy_spike(cid, delta) do |ev|
+    return Action.revoke(ev.cid, reason: "stream revoke")
+  end
+end
+
+def start_raw_stream(intent_id: U32, call_site: U16, path: String) -> U16
+  shm = ipc.hv_os_shm_ptr()
+  pp = path.cstr
+  i: Usize = 0
+  while i < path.len
+    shm[i] = pp[i]
+    i += 1
+  end
+  shm[path.len] = 0
+  j: Usize = 0
+  while j < 1024
+    shm[path.len + 1 + j] = 65
+    j += 1
+  end
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.fs_write.to_u16
+  req.intent_id = intent_id
+  req.call_site_id = call_site
+  req.flags = 2
+  req.path_len = path.len.to_u32
+  req.data_len = 1024
+  req.aux0 = 4096
+  resp = ipc.IpcResp.zero()
+  if ipc.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[ipc.IpcReq]().to_u32) != 0
+    return 0xFFFF
+  end
+  if ipc.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[ipc.IpcResp]().to_u32) != 0
+    return 0xFFFF
+  end
+  resp.err_code
+end
+
+def send_stream_chunk(intent_id: U32, final_flag: U32) -> U16
+  shm = ipc.hv_os_shm_ptr()
+  j: Usize = 0
+  while j < 1024
+    shm[j] = 66
+    j += 1
+  end
+  req = ipc.IpcReq.zero()
+  req.op = ipc.IpcOp.stream_write_next.to_u16
+  req.intent_id = intent_id
+  req.flags = final_flag
+  req.data_len = 1024
+  resp = ipc.IpcResp.zero()
+  if ipc.hv_os_target_send(bitcast[Ptr[U8]](&req), sizeof[ipc.IpcReq]().to_u32) != 0
+    return 0xFFFF
+  end
+  if ipc.hv_os_target_recv(bitcast[Ptr[U8]](&resp), sizeof[ipc.IpcResp]().to_u32) != 0
+    return 0xFFFF
+  end
+  resp.err_code
+end
+
+def run_stream_exit_unclean() -> Result[Unit, HvErr]
+  with_intent(
+    label: "o_su",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |o_ctx|
+    Fs.write(o_ctx, "/tmp/hv_e2e38/outer/su_outer.txt", "o")?
+    with_intent(
+      label: "i_su",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |i_ctx|
+      if false
+        Fs.write(i_ctx, "/tmp/hv_e2e38/inner/unused_su.txt", "u")?
+      end
+      rc0 = start_raw_stream(i_ctx.intent_id, 2, "/tmp/hv_e2e38/inner/su_partial.bin")
+      if rc0 != HvErr.ok.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      return Result[Unit, HvErr].err(HvErr.io_error)
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_stream_exit_clean_and_mismatch() -> Result[Unit, HvErr]
+  with_intent(
+    label: "o_sc",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |o_ctx|
+    Fs.write(o_ctx, "/tmp/hv_e2e38/outer/sc_outer.txt", "ok-sc")?
+    with_intent(
+      label: "i_sc",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      auth: CausalAuth.delegated
+    ) do |i_ctx|
+      while false
+        Fs.write(i_ctx, "/tmp/hv_e2e38/inner/unused_sc.txt", "u")?
+      end
+      rc0 = start_raw_stream(i_ctx.intent_id, 4, "/tmp/hv_e2e38/inner/sc_partial.bin")
+      if rc0 != HvErr.ok.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Mismatched intent_id on stream_write_next must abort stream and return intent_violation
+      rc_bad = send_stream_chunk(o_ctx.intent_id, 4)
+      if rc_bad != HvErr.intent_violation.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+      # Start another partial stream and let clean nested exit abort it without promoting
+      rc1 = start_raw_stream(i_ctx.intent_id, 4, "/tmp/hv_e2e38/inner/sc_partial2.bin")
+      if rc1 != HvErr.ok.to_u16
+        return Result[Unit, HvErr].err(HvErr.io_error)
+      end
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def run_stream_revoke() -> Result[Unit, HvErr]
+  with_intent(
+    label: "o_sr",
+    caps: [Cap.fs_write],
+    mode: EffectMode.staged,
+    path_prefix: "/tmp/hv_e2e38/outer/",
+    max_ops: 4,
+    auth: CausalAuth.delegated
+  ) do |o_ctx|
+    Fs.write(o_ctx, "/tmp/hv_e2e38/outer/sr_outer.txt", "sr-o")?
+    with_intent(
+      label: "i_sr",
+      caps: [Cap.fs_write],
+      mode: EffectMode.staged,
+      path_prefix: "/tmp/hv_e2e38/inner/",
+      max_ops: 4,
+      max_entropy_delta: 2.5,
+      auth: CausalAuth.delegated
+    ) do |i_ctx|
+      buf = Array[U8].new()
+      k: Usize = 0
+      while k < 196608
+        if k >= 140000 and k < 141024
+          buf.push((((k * 73) ^ (k >> 3) ^ 0x5A) & 0xFF).to_u8)
+        else
+          buf.push(65)
+        end
+        k += 1
+      end
+      Fs.write_bytes(i_ctx, "/tmp/hv_e2e38/inner/sr_hi.bin", buf.as_slice)?
+    end
+  end
+  Result[Unit, HvErr].ok(Unit.zero())
+end
+
+def main() -> I32
+  match run_stream_exit_unclean()
+  when .err(e)
+    if e != HvErr.io_error
+      puts("SU_ERR=#{e.to_u16}")
+      return 1
+    end
+  when .ok(_)
+    puts("SU_UNEXPECTED_OK")
+    return 1
+  end
+  match run_stream_exit_clean_and_mismatch()
+  when .err(e)
+    puts("SC_ERR=#{e.to_u16}")
+    return 1
+  when .ok(_)
+  end
+  match run_stream_revoke()
+  when .err(e)
+    if e == HvErr.revoked
+      puts("NESTED_STREAM_ABORT_OK")
+      return 0
+    end
+    puts("SR_ERR=#{e.to_u16}")
+    1
+  when .ok(_)
+    puts("SR_UNEXPECTED_OK")
+    1
+  end
+end
+EOF
+"$HVC" build --allow-trusted-ffi /tmp/hv_e2e38/nested_stream_abort.hlv -o /tmp/hv_e2e38/nested_stream_abort
+/tmp/hv_e2e38/nested_stream_abort | grep -q "NESTED_STREAM_ABORT_OK"
+if [ -e /tmp/hv_e2e38/outer/su_outer.txt ] || [ -e /tmp/hv_e2e38/inner/su_partial.bin ] || [ -e /tmp/hv_e2e38/inner/sc_partial.bin ] || [ -e /tmp/hv_e2e38/inner/sc_partial2.bin ] || [ -e /tmp/hv_e2e38/outer/sr_outer.txt ] || [ -e /tmp/hv_e2e38/inner/sr_hi.bin ]; then
+  echo "FAIL: interrupted streaming write leaked/promoted file(s)"
+  exit 1
+fi
+grep -q "^ok-sc$" /tmp/hv_e2e38/outer/sc_outer.txt
+assert_no_stages_38 "nested_stream_abort"
+
+rm -rf /tmp/hv_e2e38
+echo "E2E38_NESTED_INTENT_CLEANUP_OK"
+
 echo "ALL E2E DUAL-PLANE TESTS PASSED"
 

@@ -78,7 +78,11 @@ def parse_pos_int(s: String) -> I64
     if c < 48 or c > 57
       return -1
     end
-    v = v * 10 + (c - 48).to_i64
+    d = (c - 48).to_i64
+    if v > (9223372036854775807 - d) / 10
+      return -1
+    end
+    v = v * 10 + d
     i += 1
   end
   v
@@ -159,6 +163,11 @@ def collect_test_files(target: String, out: Array[String]) -> Void
   end
 end
 
+def missing_flag_val(prefix: String, flag: String) -> I32
+  proc.eputs("#{prefix}: missing value for '#{flag}'")
+  1
+end
+
 def main() -> I32
   argv = proc.args()
   if argv.len < 2
@@ -181,7 +190,10 @@ def main() -> I32
     ki: Usize = 2
     while ki < argv.len
       ka = argv[ki]
-      if ka == "-o" and ki + 1 < argv.len
+      if ka == "-o"
+        if ki + 1 >= argv.len or argv[ki + 1].len == 0
+          return missing_flag_val("hvc keygen", "-o")
+        end
         out_key = argv[ki + 1]
         ki += 2
       else
@@ -203,15 +215,33 @@ def main() -> I32
     bi: Usize = 2
     while bi < argv.len
       ba = argv[bi]
-      if ba == "--verify-note"
+      if ba == "--"
+        bi += 1
+        while bi < argv.len
+          if bc_path.len == 0
+            bc_path = argv[bi]
+            bi += 1
+          else
+            proc.eputs("hvc inspect-bc: unrecognized argument '#{argv[bi]}'")
+            return 1
+          end
+        end
+        break
+      elsif ba == "--verify-note"
         require_note = true
         bi += 1
-      elsif ba == "--pubkey" and bi + 1 < argv.len
+      elsif ba == "--pubkey"
+        if bi + 1 >= argv.len or argv[bi + 1].len == 0
+          return missing_flag_val("hvc inspect-bc", "--pubkey")
+        end
         expected_pk = argv[bi + 1]
         require_note = true
         bi += 2
       elsif str_starts_with(ba, "--pubkey=")
         expected_pk = str_tail(ba, 9)
+        if expected_pk.len == 0
+          return missing_flag_val("hvc inspect-bc", "--pubkey")
+        end
         require_note = true
         bi += 1
       elsif !str_starts_with(ba, "-") and bc_path.len == 0
@@ -242,26 +272,63 @@ def main() -> I32
     li: Usize = 2
     while li < argv.len
       la = argv[li]
-      if la == "--json" or la == "--format=json"
+      if la == "--"
+        li += 1
+        while li < argv.len
+          if l_path.len == 0
+            l_path = argv[li]
+            li += 1
+          else
+            proc.eputs("hvc inspect-ledger: unrecognized argument '#{argv[li]}'")
+            return 1
+          end
+        end
+        break
+      elsif la == "--json" or la == "--format=json"
         l_json = true
         li += 1
+      elsif la == "--format"
+        if li + 1 >= argv.len
+          return missing_flag_val("hvc inspect-ledger", "--format")
+        end
+        proc.eputs("hvc inspect-ledger: unrecognized argument '--format' (use '--format=json')")
+        return 1
+      elsif str_starts_with(la, "--format=")
+        l_fmt = str_tail(la, 9)
+        if l_fmt.len == 0
+          return missing_flag_val("hvc inspect-ledger", "--format")
+        end
+        proc.eputs("hvc inspect-ledger: invalid format '#{l_fmt}' (expected json)")
+        return 1
       elsif la == "--verify"
         l_verify = true
         li += 1
-      elsif la == "--sig" and li + 1 < argv.len
+      elsif la == "--sig"
+        if li + 1 >= argv.len or argv[li + 1].len == 0
+          return missing_flag_val("hvc inspect-ledger", "--sig")
+        end
         l_sig = argv[li + 1]
         l_verify = true
         li += 2
       elsif str_starts_with(la, "--sig=")
         l_sig = str_tail(la, 6)
+        if l_sig.len == 0
+          return missing_flag_val("hvc inspect-ledger", "--sig")
+        end
         l_verify = true
         li += 1
-      elsif la == "--pubkey" and li + 1 < argv.len
+      elsif la == "--pubkey"
+        if li + 1 >= argv.len or argv[li + 1].len == 0
+          return missing_flag_val("hvc inspect-ledger", "--pubkey")
+        end
         l_pk = argv[li + 1]
         l_verify = true
         li += 2
       elsif str_starts_with(la, "--pubkey=")
         l_pk = str_tail(la, 9)
+        if l_pk.len == 0
+          return missing_flag_val("hvc inspect-ledger", "--pubkey")
+        end
         l_verify = true
         li += 1
       elsif !str_starts_with(la, "-") and l_path.len == 0
@@ -284,7 +351,35 @@ def main() -> I32
       proc.eputs("hvc inspect-guest: missing <file.hvgm> path")
       return 1
     end
-    return gem.inspect_guest_file(argv[2])
+    g_path = ""
+    igi: Usize = 2
+    while igi < argv.len
+      iga = argv[igi]
+      if iga == "--"
+        igi += 1
+        while igi < argv.len
+          if g_path.len == 0
+            g_path = argv[igi]
+            igi += 1
+          else
+            proc.eputs("hvc inspect-guest: unrecognized argument '#{argv[igi]}'")
+            return 1
+          end
+        end
+        break
+      elsif !str_starts_with(iga, "-") and g_path.len == 0
+        g_path = iga
+        igi += 1
+      else
+        proc.eputs("hvc inspect-guest: unrecognized argument '#{iga}'")
+        return 1
+      end
+    end
+    if g_path.len == 0
+      proc.eputs("hvc inspect-guest: missing <file.hvgm> path")
+      return 1
+    end
+    return gem.inspect_guest_file(g_path)
   end
 
   if cmd == "build-guest"
@@ -298,16 +393,40 @@ def main() -> I32
     gi: Usize = 2
     while gi < argv.len
       ga = argv[gi]
-      if ga == "-o" and gi + 1 < argv.len
+      if ga == "--"
+        gi += 1
+        while gi < argv.len
+          if g_entry_file.len == 0
+            g_entry_file = argv[gi]
+            gi += 1
+          else
+            proc.eputs("hvc build-guest: unrecognized argument '#{argv[gi]}'")
+            return 1
+          end
+        end
+        break
+      elsif ga == "-o"
+        if gi + 1 >= argv.len or argv[gi + 1].len == 0
+          return missing_flag_val("hvc build-guest", "-o")
+        end
         g_out = argv[gi + 1]
         gi += 2
-      elsif ga == "--entry" and gi + 1 < argv.len
+      elsif ga == "--entry"
+        if gi + 1 >= argv.len or argv[gi + 1].len == 0
+          return missing_flag_val("hvc build-guest", "--entry")
+        end
         g_entry_fn = argv[gi + 1]
         gi += 2
       elsif str_starts_with(ga, "--entry=")
         g_entry_fn = str_tail(ga, 8)
+        if g_entry_fn.len == 0
+          return missing_flag_val("hvc build-guest", "--entry")
+        end
         gi += 1
-      elsif ga == "--mem-pages" and gi + 1 < argv.len
+      elsif ga == "--mem-pages"
+        if gi + 1 >= argv.len or argv[gi + 1].len == 0
+          return missing_flag_val("hvc build-guest", "--mem-pages")
+        end
         pv_g = parse_pos_int(argv[gi + 1])
         if pv_g < 1 or pv_g > 16
           proc.eputs("hvc build-guest: --mem-pages must be 1..16")
@@ -316,14 +435,21 @@ def main() -> I32
         g_pages = pv_g.to_u16
         gi += 2
       elsif str_starts_with(ga, "--mem-pages=")
-        pv_g2 = parse_pos_int(str_tail(ga, 12))
+        mp_val = str_tail(ga, 12)
+        if mp_val.len == 0
+          return missing_flag_val("hvc build-guest", "--mem-pages")
+        end
+        pv_g2 = parse_pos_int(mp_val)
         if pv_g2 < 1 or pv_g2 > 16
           proc.eputs("hvc build-guest: --mem-pages must be 1..16")
           return 1
         end
         g_pages = pv_g2.to_u16
         gi += 1
-      elsif ga == "--max-branch-bits" and gi + 1 < argv.len
+      elsif ga == "--max-branch-bits"
+        if gi + 1 >= argv.len or argv[gi + 1].len == 0
+          return missing_flag_val("hvc build-guest", "--max-branch-bits")
+        end
         g_max_b = parse_pos_int(argv[gi + 1])
         if g_max_b < 0 or g_max_b > 255
           proc.eputs("hvc build-guest: --max-branch-bits must be 0..255")
@@ -331,13 +457,20 @@ def main() -> I32
         end
         gi += 2
       elsif str_starts_with(ga, "--max-branch-bits=")
-        g_max_b = parse_pos_int(str_tail(ga, 18))
+        mb_val = str_tail(ga, 18)
+        if mb_val.len == 0
+          return missing_flag_val("hvc build-guest", "--max-branch-bits")
+        end
+        g_max_b = parse_pos_int(mb_val)
         if g_max_b < 0 or g_max_b > 255
           proc.eputs("hvc build-guest: --max-branch-bits must be 0..255")
           return 1
         end
         gi += 1
-      elsif ga == "--max-residual-bits" and gi + 1 < argv.len
+      elsif ga == "--max-residual-bits"
+        if gi + 1 >= argv.len or argv[gi + 1].len == 0
+          return missing_flag_val("hvc build-guest", "--max-residual-bits")
+        end
         g_max_r = parse_pos_int(argv[gi + 1])
         if g_max_r < 0 or g_max_r > 255
           proc.eputs("hvc build-guest: --max-residual-bits must be 0..255")
@@ -345,7 +478,11 @@ def main() -> I32
         end
         gi += 2
       elsif str_starts_with(ga, "--max-residual-bits=")
-        g_max_r = parse_pos_int(str_tail(ga, 20))
+        mr_val = str_tail(ga, 20)
+        if mr_val.len == 0
+          return missing_flag_val("hvc build-guest", "--max-residual-bits")
+        end
+        g_max_r = parse_pos_int(mr_val)
         if g_max_r < 0 or g_max_r > 255
           proc.eputs("hvc build-guest: --max-residual-bits must be 0..255")
           return 1
@@ -424,22 +561,34 @@ def main() -> I32
         i += 1
       end
       break
-    elsif a == "-o" and i + 1 < argv.len
+    elsif a == "-o"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "-o")
+      end
       out_bin = argv[i + 1]
       i += 2
-    elsif a == "-I" and i + 1 < argv.len
+    elsif a == "-I"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "-I")
+      end
       include_dirs.push(argv[i + 1])
       i += 2
     elsif str_starts_with(a, "-I") and a.len > 2
       include_dirs.push(str_tail(a, 2))
       i += 1
-    elsif a == "-L" and i + 1 < argv.len
+    elsif a == "-L"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "-L")
+      end
       lib_dirs.push(argv[i + 1])
       i += 2
     elsif str_starts_with(a, "-L") and a.len > 2
       lib_dirs.push(str_tail(a, 2))
       i += 1
-    elsif a == "-l" and i + 1 < argv.len
+    elsif a == "-l"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "-l")
+      end
       link_libs.push(argv[i + 1])
       i += 2
     elsif str_starts_with(a, "-l") and a.len > 2
@@ -454,10 +603,26 @@ def main() -> I32
     elsif a == "--format=json"
       json_format = true
       i += 1
+    elsif a == "--format"
+      if i + 1 >= argv.len
+        return missing_flag_val("hvc #{cmd}", "--format")
+      end
+      proc.eputs("hvc #{cmd}: unrecognized flag '--format' (use '--format=json')")
+      return 1
+    elsif str_starts_with(a, "--format=")
+      fv = str_tail(a, 9)
+      if fv.len == 0
+        return missing_flag_val("hvc #{cmd}", "--format")
+      end
+      proc.eputs("hvc #{cmd}: invalid format '#{fv}' (expected json)")
+      return 1
     elsif a == "--allow-trusted-ffi"
       allow_trusted_ffi = true
       i += 1
-    elsif a == "--worker-entry" and i + 1 < argv.len
+    elsif a == "--worker-entry"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "--worker-entry")
+      end
       worker_prefix = argv[i + 1]
       if !is_valid_worker_prefix(worker_prefix)
         proc.eputs("hvc: invalid --worker-entry prefix '#{worker_prefix}' (expected [a-z_][a-z0-9_]*)")
@@ -466,6 +631,9 @@ def main() -> I32
       i += 2
     elsif str_starts_with(a, "--worker-entry=")
       worker_prefix = str_tail(a, 15)
+      if worker_prefix.len == 0
+        return missing_flag_val("hvc #{cmd}", "--worker-entry")
+      end
       if !is_valid_worker_prefix(worker_prefix)
         proc.eputs("hvc: invalid --worker-entry prefix '#{worker_prefix}' (expected [a-z_][a-z0-9_]*)")
         return 1
@@ -474,23 +642,47 @@ def main() -> I32
     elsif a == "--attest"
       attested = true
       i += 1
-    elsif a == "--attest-key" and i + 1 < argv.len
+    elsif a == "--attest-key"
+      if i + 1 >= argv.len or argv[i + 1].len == 0
+        return missing_flag_val("hvc #{cmd}", "--attest-key")
+      end
       attested = true
       attest_key_path = argv[i + 1]
       i += 2
     elsif str_starts_with(a, "--attest-key=")
       attested = true
       attest_key_path = str_tail(a, 13)
+      if attest_key_path.len == 0
+        return missing_flag_val("hvc #{cmd}", "--attest-key")
+      end
       i += 1
+    elsif a == "--backend"
+      if i + 1 >= argv.len
+        return missing_flag_val("hvc #{cmd}", "--backend")
+      end
+      proc.eputs("hvc #{cmd}: unrecognized flag '--backend' (use '--backend=llvm|c11')")
+      return 1
     elsif str_starts_with(a, "--backend=")
       backend = str_tail(a, 10)
+      if backend.len == 0
+        return missing_flag_val("hvc #{cmd}", "--backend")
+      end
       if backend != "llvm" and backend != "c11" and backend != "c"
         proc.eputs("hvc: invalid backend '#{backend}' (expected llvm or c11)")
         return 1
       end
       i += 1
+    elsif a == "--policy"
+      if i + 1 >= argv.len
+        return missing_flag_val("hvc #{cmd}", "--policy")
+      end
+      proc.eputs("hvc #{cmd}: unrecognized flag '--policy' (use '--policy=strict|audit')")
+      return 1
     elsif str_starts_with(a, "--policy=")
       pv = str_tail(a, 9)
+      if pv.len == 0
+        return missing_flag_val("hvc #{cmd}", "--policy")
+      end
       if pv == "audit"
         policy_strict = false
       elsif pv == "strict"

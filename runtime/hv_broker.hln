@@ -364,10 +364,32 @@ def discard_all_staged(slot: Ptr[ActiveIntent]) -> Void
       slot.staged[s].used = 0
       slot.staged[s].op_kind = 0
       slot.staged[s].file_bytes = 0
+      slot.staged[s].stage_name[0] = 0
     end
     s += 1
   end
   slot.staged_bytes = 0
+end
+
+@[nogc]
+def discard_staged_slot(slot: Ptr[ActiveIntent], idx: Usize) -> Void
+  if idx >= 32
+    return
+  end
+  if slot.staged[idx].used != 0
+    if slot.staged[idx].op_kind == 1 and slot.dir_fd >= 0
+      _ = ipc.hv_os_discard_staged(slot.dir_fd, &slot.staged[idx].stage_name[0])
+    end
+    if slot.staged_bytes >= slot.staged[idx].file_bytes
+      slot.staged_bytes -= slot.staged[idx].file_bytes
+    else
+      slot.staged_bytes = 0
+    end
+    slot.staged[idx].used = 0
+    slot.staged[idx].op_kind = 0
+    slot.staged[idx].file_bytes = 0
+    slot.staged[idx].stage_name[0] = 0
+  end
 end
 
 @[nogc]
@@ -736,6 +758,8 @@ def abort_active_stream(st: Ptr[BrokerStreamState], intents: Slice[ActiveIntent]
       ipc.hv_os_stage_abort(sl.dir_fd, st.fd, &sl.staged[st.fslot_idx].stage_name[0])
       sl.staged[st.fslot_idx].used = 0
       sl.staged[st.fslot_idx].op_kind = 0
+      sl.staged[st.fslot_idx].file_bytes = 0
+      sl.staged[st.fslot_idx].stage_name[0] = 0
     else
       ipc.hv_os_close_stream_fd(st.fd)
     end
@@ -1058,7 +1082,11 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
 
         if req.op == IpcOp.stream_read_next.to_u16
           if stream.kind != 1 or stream.fd < 0
+            abort_active_stream(&stream, intents)
             resp.err_code = hvt.HvErr.invalid_argument.to_u16
+          elsif stream.intent_idx >= active_depth or stream.intent_idx != (active_depth - 1) or req.intent_id != intents[stream.intent_idx].intent_id
+            abort_active_stream(&stream, intents)
+            resp.err_code = hvt.HvErr.intent_violation.to_u16
           else
             nch = ipc.hv_os_read_fd_chunk(stream.fd, &baseline_buf[0], 65536)
             if nch < 0
@@ -1091,6 +1119,10 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           if stream.kind != 2 or stream.fd < 0 or stream.intent_idx >= active_depth
             abort_active_stream(&stream, intents)
             resp.err_code = hvt.HvErr.invalid_argument.to_u16
+            _ = ipc.hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
+          elsif stream.intent_idx != (active_depth - 1) or req.intent_id != intents[stream.intent_idx].intent_id
+            abort_active_stream(&stream, intents)
+            resp.err_code = hvt.HvErr.intent_violation.to_u16
             _ = ipc.hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
           else
             clen = req.data_len.to_usize
@@ -1156,6 +1188,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                         running = false
                         ent_ok_w = false
                       elsif arc_ew == 1
+                        discard_staged_slot(slot_w, fidx_w)
                         ent_ok_w = false
                       end
                     end
@@ -1186,6 +1219,9 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           if stream.kind != 3 or stream.fd < 0 or stream.intent_idx >= active_depth
             abort_active_stream(&stream, intents)
             resp.err_code = hvt.HvErr.invalid_argument.to_u16
+          elsif stream.intent_idx != (active_depth - 1) or req.intent_id != intents[stream.intent_idx].intent_id
+            abort_active_stream(&stream, intents)
+            resp.err_code = hvt.HvErr.intent_violation.to_u16
           else
             clen_n = req.data_len.to_usize
             is_final_n = ((req.flags & 4) != 0)
@@ -1246,6 +1282,9 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
           if stream.kind != 4 or stream.fd < 0 or stream.intent_idx >= active_depth
             abort_active_stream(&stream, intents)
             resp.err_code = hvt.HvErr.invalid_argument.to_u16
+          elsif stream.intent_idx != (active_depth - 1) or req.intent_id != intents[stream.intent_idx].intent_id
+            abort_active_stream(&stream, intents)
+            resp.err_code = hvt.HvErr.intent_violation.to_u16
           else
             nr1 = ipc.hv_os_net_stream_read(stream.fd, &baseline_buf[0], 65536)
             if nr1 < 0
@@ -1363,7 +1402,9 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                 ipc.hv_os_kill_target()
                 running = false
               else
-                if act_v.kind == hvt.ActionKind.throttle
+                if act_v.kind == hvt.ActionKind.revoke
+                  discard_all_staged(slot)
+                elsif act_v.kind == hvt.ActionKind.throttle
                   ipc.hv_os_sleep_ms(act_v.param_u64.to_u32)
                 end
                 _ = ipc.hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)
@@ -1643,6 +1684,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                             running = false
                             ent_ok = false
                           elsif arc_e == 1
+                            discard_staged_slot(slot, fslot_idx)
                             ent_ok = false
                           end
                         end
@@ -1677,15 +1719,7 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                         if extract_rel_broker(prefix_ptr, &priv_path[0], &rel_tmp[0], 256)
                           ex_s = find_staged_slot(slot, &rel_tmp[0])
                           if ex_s < 32 and slot.staged[ex_s].op_kind == 1
-                            _ = ipc.hv_os_discard_staged(slot.dir_fd, &slot.staged[ex_s].stage_name[0])
-                            if slot.staged_bytes >= slot.staged[ex_s].file_bytes
-                              slot.staged_bytes -= slot.staged[ex_s].file_bytes
-                            else
-                              slot.staged_bytes = 0
-                            end
-                            slot.staged[ex_s].used = 0
-                            slot.staged[ex_s].op_kind = 0
-                            slot.staged[ex_s].file_bytes = 0
+                            discard_staged_slot(slot, ex_s)
                             resp.err_code = hvt.HvErr.ok.to_u16
                             ledger_append(ledger, &ledger_len, &ledger_meta, cid, last_cid, slot.intent_id, slot.dca_state, eff_orig, hvt.CommitStatus.staged, eff_pc, eff_res, 0, ipc.hv_os_make_slice_u8(&priv_path[0], path_len))
                           else
@@ -1857,7 +1891,9 @@ def broker_serve_loop(img: Slice[U8], layout: Ptr[ver.HvbcLayout]) -> I32
                 ipc.hv_os_kill_target()
                 running = false
               else
-                if act_v2.kind == hvt.ActionKind.throttle
+                if act_v2.kind == hvt.ActionKind.revoke
+                  discard_all_staged(slot)
+                elsif act_v2.kind == hvt.ActionKind.throttle
                   ipc.hv_os_sleep_ms(act_v2.param_u64.to_u32)
                 end
                 _ = ipc.hv_os_broker_send(bitcast[Ptr[U8]](&resp), sizeof[IpcResp]().to_u32)

@@ -260,31 +260,143 @@ def test_fuzz_hvgm_verifier_and_execution() -> Void
 end
 
 def test_ssrf_dns_rebinding_guard() -> Void
-  # Domain names resolving to loopback / RFC1918 / link-local IMDS / IPv6 ULA / IPv4-mapped must be blocked!
+  # Domain names resolving to loopback / RFC1918 / link-local IMDS / IPv6 ULA / IPv4-mapped must be blocked.
   rfc1918_a = "10." + "0.0.5"
+  rfc1918_a_lo = "10." + "0.0.1"
+  rfc1918_a_hi = "10." + "255.255.255"
   rfc1918_b = "172." + "16.4.2"
+  rfc1918_b_lo = "172." + "16.0.1"
+  rfc1918_b_hi = "172." + "31.255.255"
+  rfc1918_b_below = "172." + "15.255.255"
+  rfc1918_b_above = "172." + "32.0.1"
   rfc1918_c = "192." + "168.1.10"
+  rfc1918_c_1 = "192." + "168.1.1"
   imds_ip = "169." + "254.169.254"
   cgnat_ip = "100." + "64.0.1"
+  cgnat_hi = "100." + "127.255.255"
+  cgnat_below = "100." + "63.255.255"
+  cgnat_above = "100." + "128.0.1"
+  ietf_proto_ip = "192." + "0.0.1"
+  ietf_proto_above = "192." + "0.1.1"
+  cur_net_ip = "0." + "1.2.3"
+  mcast_ip = "224." + "0.0.1"
+  resv_ip = "240." + "0.0.1"
+  bcast_ip = "255." + "255.255.255"
+  pub_v4_a = "93." + "184.216.34"
+  pub_v4_b = "8." + "8.8.8"
   mapped_imds = "::ffff:" + imds_ip
+  mapped_a = "::ffff:" + rfc1918_a_lo
+  mapped_b = "::ffff:" + rfc1918_b_lo
+  mapped_c = "::ffff:" + rfc1918_c_1
+  mapped_cgnat = "::ffff:" + cgnat_ip
+  mapped_zero = "::ffff:" + "0.0.0.0"
+  mapped_mcast = "::ffff:" + mcast_ip
+  mapped_pub_a = "::ffff:" + pub_v4_a
+  mapped_pub_b = "::ffff:" + pub_v4_b
+  mapped_b_below = "::ffff:" + rfc1918_b_below
+  mapped_b_above = "::ffff:" + rfc1918_b_above
+  compat_lo = "::" + "127.0.0.1"
+  compat_imds = "::" + imds_ip
+  compat_a = "::" + rfc1918_a_lo
+  trans_lo = "::ffff:0:" + "127.0.0.1"
+  trans_imds = "::ffff:0:" + imds_ip
+  trans_pub = "::ffff:0:" + pub_v4_a
+  nat64_lo = "64:ff9b::" + "127.0.0.1"
+  nat64_imds = "64:ff9b::" + imds_ip
+  nat64_a = "64:ff9b::" + rfc1918_a_lo
+  nat64_pub_a = "64:ff9b::" + pub_v4_a
+  nat64_pub_b = "64:ff9b::" + pub_v4_b
+
+  # IPv4 blocked ranges and boundaries
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "0.0.0.0".cstr), 0, "block domain -> 0.0.0.0")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cur_net_ip.cstr), 0, "block domain -> RFC1122 current-net /8")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "127.0.0.1".cstr), 0, "block domain -> loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_a_lo.cstr), 0, "block domain -> RFC1918 /8 low")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_a.cstr), 0, "block domain -> RFC1918 /8")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_a_hi.cstr), 0, "block domain -> RFC1918 /8 high")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, imds_ip.cstr), 0, "block domain -> IMDS link-local")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b_lo.cstr), 0, "block domain -> RFC1918 /12 low")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b.cstr), 0, "block domain -> RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b_hi.cstr), 0, "block domain -> RFC1918 /12 high")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_c.cstr), 0, "block domain -> RFC1918 /16")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_ip.cstr), 0, "block domain -> CGNAT /10")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::1".cstr), 0, "block domain -> ::1")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fe80::1".cstr), 0, "block domain -> fe80::1")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fc00::1".cstr), 0, "block domain -> fc00::1")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::ffff:127.0.0.1".cstr), 0, "block domain -> ::ffff:127.0.0.1")
-  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_imds.cstr), 0, "block domain -> IPv4-mapped IMDS")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_c_1.cstr), 0, "block domain -> RFC1918 /16 .1.1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_ip.cstr), 0, "block domain -> CGNAT /10 low")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_hi.cstr), 0, "block domain -> CGNAT /10 high")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, ietf_proto_ip.cstr), 0, "block domain -> RFC6890 IETF protocol /24")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mcast_ip.cstr), 0, "block domain -> multicast /4")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, resv_ip.cstr), 0, "block domain -> reserved /4")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, bcast_ip.cstr), 0, "block domain -> broadcast")
+
+  # IPv4 allowed boundaries and public addresses
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b_below.cstr), 1, "allow domain -> below RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, rfc1918_b_above.cstr), 1, "allow domain -> above RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_below.cstr), 1, "allow domain -> below CGNAT /10")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, cgnat_above.cstr), 1, "allow domain -> above CGNAT /10")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, ietf_proto_above.cstr), 1, "allow domain -> above RFC6890 /24")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, pub_v4_a.cstr), 1, "allow domain -> public IPv4 A")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, pub_v4_b.cstr), 1, "allow domain -> public IPv4 B")
   # Public IPs allowed for domain names (RFC 5737 TEST-NET-2 & RFC 3849 IPv6 doc range)
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "198.51.100.42".cstr), 1, "allow domain -> public IPv4")
+
+  # IPv6 special ranges, boundaries, and public addresses
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::".cstr), 0, "block domain -> ::")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::1".cstr), 0, "block domain -> ::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fe80::1".cstr), 0, "block domain -> fe80::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "FE80::1".cstr), 0, "block domain -> FE80::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "febf::1".cstr), 0, "block domain -> febf::1 (fe80::/10 high)")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fec0::1".cstr), 1, "allow domain -> fec0::1 (outside fe80::/10)")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fbff::1".cstr), 1, "allow domain -> fbff::1 (below fc00::/7)")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fc00::1".cstr), 0, "block domain -> fc00::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fd12:3456::1".cstr), 0, "block domain -> fd12:3456::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fdff::1".cstr), 0, "block domain -> fdff::1 (fc00::/7 high)")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "fe00::1".cstr), 1, "allow domain -> fe00::1 (above fc00::/7)")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "ff02::1".cstr), 0, "block domain -> ff02::1")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "2001:db8::1".cstr), 1, "allow domain -> public IPv6")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "2001:4860:4860::8888".cstr), 1, "allow domain -> public IPv6 A")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "2606:2800:220:1:248:1893:25c8:1946".cstr), 1, "allow domain -> public IPv6 B")
+
+  # IPv4-mapped IPv6 (::ffff:0:0/96)
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::ffff:127.0.0.1".cstr), 0, "block domain -> ::ffff:127.0.0.1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "::FFFF:127.0.0.1".cstr), 0, "block domain -> ::FFFF:127.0.0.1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "0:0:0:0:0:ffff:7f00:0001".cstr), 0, "block domain -> expanded mapped loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_imds.cstr), 0, "block domain -> IPv4-mapped IMDS")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_a.cstr), 0, "block domain -> IPv4-mapped RFC1918 /8")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_b.cstr), 0, "block domain -> IPv4-mapped RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_c.cstr), 0, "block domain -> IPv4-mapped RFC1918 /16")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_cgnat.cstr), 0, "block domain -> IPv4-mapped CGNAT /10")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_zero.cstr), 0, "block domain -> IPv4-mapped 0.0.0.0")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_mcast.cstr), 0, "block domain -> IPv4-mapped multicast")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_pub_a.cstr), 1, "allow domain -> IPv4-mapped public A")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_pub_b.cstr), 1, "allow domain -> IPv4-mapped public B")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_b_below.cstr), 1, "allow domain -> IPv4-mapped below RFC1918 /12")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, mapped_b_above.cstr), 1, "allow domain -> IPv4-mapped above RFC1918 /12")
+
+  # IPv4-compatible (::/96), IPv4-translated (::ffff:0:0:0/96), and NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, compat_lo.cstr), 0, "block domain -> IPv4-compat loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, compat_imds.cstr), 0, "block domain -> IPv4-compat IMDS")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, compat_a.cstr), 0, "block domain -> IPv4-compat RFC1918 /8")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, trans_lo.cstr), 0, "block domain -> IPv4-translated loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, trans_imds.cstr), 0, "block domain -> IPv4-translated IMDS")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, trans_pub.cstr), 1, "allow domain -> IPv4-translated public")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, nat64_lo.cstr), 0, "block domain -> NAT64 loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, nat64_imds.cstr), 0, "block domain -> NAT64 IMDS")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, nat64_a.cstr), 0, "block domain -> NAT64 RFC1918 /8")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "64:ff9b:1::1".cstr), 0, "block domain -> NAT64 local-use /48")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, nat64_pub_a.cstr), 1, "allow domain -> NAT64 public A")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, nat64_pub_b.cstr), 1, "allow domain -> NAT64 public B")
+
   # Explicit IP literals or localhost in net_allow are explicitly authorized
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("127.0.0.1".cstr, "127.0.0.1".cstr), 1, "allow explicit 127.0.0.1")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("localhost".cstr, "127.0.0.1".cstr), 1, "allow explicit localhost")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("LOCALHOST".cstr, "127.0.0.1".cstr), 1, "allow explicit LOCALHOST")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("localhost.".cstr, "::1".cstr), 1, "allow explicit localhost.")
   t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("::1".cstr, "::1".cstr), 1, "allow explicit ::1")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("::ffff:127.0.0.1".cstr, "::ffff:127.0.0.1".cstr), 1, "allow explicit ::ffff:127.0.0.1")
+  # Subdomains of localhost and empty hosts are not exempt; malformed resolved IPs fail with -1
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("evil.localhost".cstr, "127.0.0.1".cstr), 0, "block evil.localhost -> loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("".cstr, "127.0.0.1".cstr), 0, "block empty host -> loopback")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "not-an-ip".cstr), -1, "reject malformed resolved IP")
+  t.assert_eq(ipc.hv_os_check_resolved_ip_allowed("api.example.com".cstr, "".cstr), -1, "reject empty resolved IP")
 end
 
 def test_ctap2_ed25519_assertion_verification() -> Void

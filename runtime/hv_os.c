@@ -189,21 +189,34 @@ static int hv_ipv4_is_private_or_special(const uint8_t ip[4]) {
 }
 
 static int hv_ipv6_is_private_or_special(const uint8_t ip[16]) {
-    int all_zero = 1;
-    for (int i = 0; i < 15; i++) {
-        if (ip[i] != 0) { all_zero = 0; break; }
-    }
-    if (all_zero && (ip[15] == 0 || ip[15] == 1)) return 1;      /* :: and ::1 */
     if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) return 1;       /* fe80::/10 link-local */
     if ((ip[0] & 0xFE) == 0xFC) return 1;                        /* fc00::/7 ULA */
     if (ip[0] == 0xFF) return 1;                                 /* ff00::/8 multicast */
-    /* IPv4-mapped IPv6 ::ffff:0:0/96 */
-    int v4m = 1;
-    for (int i = 0; i < 10; i++) {
-        if (ip[i] != 0) { v4m = 0; break; }
+    /* NAT64 well-known (64:ff9b::/96, RFC 6052) and local-use (64:ff9b:1::/48, RFC 8215). */
+    if (ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xFF && ip[3] == 0x9B) {
+        if (ip[4] == 0x00 && ip[5] == 0x01) return 1;
+        int z = 1;
+        for (int i = 4; i < 12; i++) {
+            if (ip[i] != 0) { z = 0; break; }
+        }
+        if (z) return hv_ipv4_is_private_or_special(ip + 12);
     }
-    if (v4m && ip[10] == 0xFF && ip[11] == 0xFF) {
-        return hv_ipv4_is_private_or_special(ip + 12);
+    /* ::/96 (unspecified, loopback, deprecated IPv4-compatible RFC 4291),
+     * ::ffff:0:0/96 (IPv4-mapped), and ::ffff:0:0:0/96 (IPv4-translated RFC 2765). */
+    int z8 = 1;
+    for (int i = 0; i < 8; i++) {
+        if (ip[i] != 0) { z8 = 0; break; }
+    }
+    if (z8) {
+        if (ip[8] == 0x00 && ip[9] == 0x00 && ip[10] == 0x00 && ip[11] == 0x00) {
+            return hv_ipv4_is_private_or_special(ip + 12);
+        }
+        if (ip[8] == 0x00 && ip[9] == 0x00 && ip[10] == 0xFF && ip[11] == 0xFF) {
+            return hv_ipv4_is_private_or_special(ip + 12);
+        }
+        if (ip[8] == 0xFF && ip[9] == 0xFF && ip[10] == 0x00 && ip[11] == 0x00) {
+            return hv_ipv4_is_private_or_special(ip + 12);
+        }
     }
     return 0;
 }
