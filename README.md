@@ -1,3 +1,7 @@
+> [!WARNING]
+> **Experimental software — do not use for real security hardening.**
+> HV is an early prototype under active development and has not been audited. Do not rely on it to isolate untrusted code, protect secrets, or enforce security boundaries in production.
+
 <div align="center">
 <p>
   <a href="https://github.com/hlangdev/hv-lang"><img src="logo.png" alt="HV" width="96" /></a>
