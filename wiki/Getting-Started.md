@@ -51,9 +51,14 @@ make install
 ## CLI Reference
 
 ```sh
-hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]
 hvc build <entry.hlv> [-o <bin>] [-O0|-O1|-O2|-O3] [-I <dir>] [-L <dir>] [-l <lib>] [extra.o|extra.a|extra.obj|extra.lib] [--backend=llvm|c11] [--policy=strict|audit] [--allow-trusted-ffi] [--attest] [--attest-key <file>] [--worker-entry <prefix>]
+hvc run <entry.hlv> [build flags...] [-- <args...>]
+hvc test <file.hlv|dir> [build flags...]
+hvc check <entry.hlv> [-I <dir>] [--explain-flow] [--format=json] [--policy=strict|audit] [--allow-trusted-ffi]
 hvc inspect-bc <binary> [--verify-note] [--pubkey <hex>]
+hvc inspect-ledger <file.hvlg> [--json] [--verify] [--sig <file.sig>] [--pubkey <hex>]
+hvc build-guest <entry.hlv> [-o <out.hvgm>] [--mem-pages <1..16>] [--max-branch-bits <N>] [--max-residual-bits <N>] [--entry <fn>] [--explain]
+hvc inspect-guest <file.hvgm>
 hvc keygen [-o <keyfile>]
 hvc --version
 hvc --help
@@ -63,29 +68,42 @@ hvc --help
 
 - `hvc check` parses the entry file, runs the quantitative provenance and FFI checks, builds the HVBC image in memory, and verifies it. Add `--explain-flow` to print each capability sink and opaque boundary with its `Origin`, `pc_bits`, `res_bits`, and check status, or `--format=json` for machine-readable diagnostics and provenance flow output.
 - `hvc build` runs the same checks, writes `.rodata.hv_bc` and `.note.hv` into a C section object, lowers the `.hlv` file to `.hln`, and compiles the final executable or library through `hlc`. On `--backend=llvm` (default), `hvc build` links the precompiled `libhv_runtime.a` (`hv_runtime.lib` on Windows) automatically so the Broker, HVBC verifier/VM, BLAKE3, and Ed25519/AEAD modules are not recompiled on every build; `--backend=c11` (or builds without the precompiled archive) falls back to compiling the runtime from source. Under `--policy=strict`, linked `.o`/`.a`/`.obj`/`.lib` inputs are scanned for static constructors across ELF64 (`.init_array`, `.preinit_array`, `.ctors`), Mach-O 64-bit (`__mod_init_func`, `__mod_term_func`), and COFF (`.CRT$XC*`). The default output path is `a.out`.
+- `hvc run` compiles `<entry.hlv>` with any `hvc build` flags and runs the resulting binary, forwarding arguments after `--`.
+- `hvc test` compiles and runs a single `.hlv` test file or every `*_test.hlv` file in a directory (sorted deterministically).
 - `hvc inspect-bc` extracts and verifies the embedded `.rodata.hv_bc` section from a binary, disassembles its intent descriptors, DCA edges, and `meta` handlers, and inspects `.note.hv` when present (including non-ELF tampered `.note.hv` fallback detection). It exits with code `126` if HVBC or `.note.hv` verification fails.
+- `hvc inspect-ledger` inspects a Broker Causal Ledger (`.hvlg`) file, optionally outputting JSON (`--json` or `--format=json`) and verifying its hash chain and optional detached signature (`--verify`, `--sig <file.sig>`, `--pubkey <hex>`).
+- `hvc build-guest` compiles an `.hlv` file to an `HVGM` guest bytecode image (default output: `guest.hvgm`, default entry: `main`, default `--mem-pages`: `2`).
+- `hvc inspect-guest` parses and prints the header and verification details of an `.hvgm` guest bytecode image.
 - `hvc keygen` generates a 32-byte Ed25519 signing seed (`-o <keyfile>` or printed to stdout) and prints its 64-char hex public key.
 
 ### Flags
 
 | Flag | Applies to | Description |
 | :--- | :--- | :--- |
-| `-o <path>` | `build`, `keygen` | Output binary, library, or keyfile path (default for `build`: `a.out`). |
-| `-O0`, `-O1`, `-O2`, `-O3` | `build` | Optimization level forwarded to `hlc` (default: `-O2`). |
-| `-I <dir>` | `check`, `build` | Repeatable module search directory for imported `.hln` files (also scanned recursively for unannotated `extern "C"`). |
-| `-L <dir>` | `build` | Repeatable library search directory forwarded to `hlc`. |
-| `-l <lib>` | `build` | Repeatable link library forwarded to `hlc`. |
-| `extra.o` / `.a` / `.obj` / `.lib` | `build` | Extra object or archive inputs linked directly into the output (scanned for static constructors under `--policy=strict`). |
+| `-o <path>` | `build`, `build-guest`, `keygen` | Output binary, library, `.hvgm` image, or keyfile path (defaults: `a.out` for `build`, `guest.hvgm` for `build-guest`). |
+| `-O0`, `-O1`, `-O2`, `-O3` | `build`, `run`, `test` | Optimization level forwarded to `hlc` (default: `-O2`). |
+| `-I <dir>` | `check`, `build`, `run`, `test` | Repeatable module search directory for imported `.hln` files (also scanned recursively for unannotated `extern "C"`). |
+| `-L <dir>` | `build`, `run`, `test` | Repeatable library search directory forwarded to `hlc`. |
+| `-l <lib>` | `build`, `run`, `test` | Repeatable link library forwarded to `hlc`. |
+| `extra.o` / `.a` / `.obj` / `.lib` | `build`, `run`, `test` | Extra object or archive inputs linked directly into the output (scanned for static constructors under `--policy=strict`). |
 | `--explain-flow` | `check` | Prints each capability sink and opaque boundary with `Origin`, `pc_bits`, `res_bits`, and check status. |
-| `--format=json` | `check` | Emits machine-readable JSON diagnostics and provenance flow reports. |
-| `--backend=llvm\|c11` | `build` | Codegen backend forwarded to `hlc` (`llvm` default using precompiled `libhv_runtime.a`; `c11` compiles through `hlc --backend c` with full `StaticArray`, payload `Result[T, E]`, and `?` support). |
-| `--policy=strict\|audit` | `check`, `build` | Policy strictness (`strict` default). `strict` rejects `@[ambient_caps(...)]`, static constructors in linked objects/archives, and compile-time `pc_bits`/`res_bits` overruns even when a `meta` handler exists. |
-| `--allow-trusted-ffi` | `check`, `build` | Permits unannotated `extern "C"` declarations in `.hlv` and imported `.hln` files and marks `.note.hv` with `FfiPosture.unverified`. |
-| `--attest` | `build` | Embeds a 192-byte `.note.hv` lineage note signed with RFC 8032 Ed25519 (using `--attest-key <file>`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed when unset; external signer authentication requires `--attest-key` and `--pubkey <hex>`). |
-| `--attest-key <file>` | `build` | 32-byte raw or 64-char hex Ed25519 seed file used to sign `.note.hv` (implies `--attest`). |
+| `--format=json` | `check`, `inspect-ledger` | Emits machine-readable JSON diagnostics and reports. |
+| `--json` | `inspect-ledger` | Shorthand for `--format=json`. |
+| `--verify` | `inspect-ledger` | Verifies the `.hvlg` causal ledger integrity (implied by `--sig` or `--pubkey`). |
+| `--sig <file.sig>` | `inspect-ledger` | Detached signature file to verify alongside the ledger (implies `--verify`). |
+| `--mem-pages <1..16>` | `build-guest` | Number of 4 KiB linear memory pages requested in the `HVGM` header (default: `2`). |
+| `--max-branch-bits <N>` | `build-guest` | Optional module Q8.8 branch-budget cap encoded in the `HVGM` header. |
+| `--max-residual-bits <N>` | `build-guest` | Optional module Q8.8 residual-budget cap encoded in the `HVGM` header. |
+| `--entry <fn>` | `build-guest` | Guest entry function name (default: `main`). |
+| `--explain` | `build-guest` | Prints guest compilation/lowering details. |
+| `--backend=llvm\|c11` | `build`, `run`, `test` | Codegen backend forwarded to `hlc` (`llvm` default using precompiled `libhv_runtime.a`; `c11` compiles through `hlc --backend c` with full `StaticArray`, payload `Result[T, E]`, and `?` support). |
+| `--policy=strict\|audit` | `check`, `build`, `run`, `test` | Policy strictness (`strict` default). `strict` rejects `@[ambient_caps(...)]`, static constructors in linked objects/archives, and compile-time `pc_bits`/`res_bits` overruns even when a `meta` handler exists. |
+| `--allow-trusted-ffi` | `check`, `build`, `run`, `test` | Permits unannotated `extern "C"` declarations in `.hlv` and imported `.hln` files and marks `.note.hv` with `FfiPosture.unverified`. |
+| `--attest` | `build`, `run`, `test` | Embeds a 192-byte `.note.hv` lineage note signed with RFC 8032 Ed25519 (using `--attest-key <file>`, `HV_ATTEST_KEY`, or an ephemeral CSPRNG seed when unset; external signer authentication requires `--attest-key` and `--pubkey <hex>`). |
+| `--attest-key <file>` | `build`, `run`, `test` | 32-byte raw or 64-char hex Ed25519 seed file used to sign `.note.hv` (implies `--attest`). |
 | `--worker-entry <prefix>` | `build` | Builds a shared library (or static library when `-o` ends in `.a` or `.lib`) without `main()`, exporting `<prefix>_run` and namespaced section accessors. See [Host-Worker Mode](Host-Worker-Mode.md). |
 | `--verify-note` | `inspect-bc` | Fails with exit code `126` if `.note.hv` is missing, malformed, or fails BLAKE3 / Ed25519 verification. |
-| `--pubkey <hex>` | `inspect-bc` | Requires `.note.hv` to be attested by the specified 64-char hex Ed25519 public key (implies `--verify-note`). |
+| `--pubkey <hex>` | `inspect-bc`, `inspect-ledger` | Requires attestation/signature verification against the specified 64-char hex Ed25519 public key (implies `--verify-note` / `--verify`). |
 
 ## Environment Variables
 

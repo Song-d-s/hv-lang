@@ -50,5 +50,5 @@ HV_SANDBOX_MODE=bench100 ./build/hv_sandbox
 
 ## Explicit Limits
 
-- `HVGM` v1 executes verified bytecode assembled via `HvgmBuilder` or `assemble_hvsm`; `hvc` does not yet compile `.hlv` source directly to `HVGM` bytecode.
+- `HVGM` v1 binaries can be assembled via `HvgmBuilder` / `assemble_hvsm` or compiled directly from `.hlv` source using `hvc build-guest <entry.hlv> [-o <out.hvgm>]` (inspect with `hvc inspect-guest <file.hvgm>`).
 - The Guest VM is an interpreter designed for small trusted computing base and auditable bounds/provenance enforcement, not JIT compute throughput. Keep heavy native compute in compiled `.hlv` / `@[nogc]` Target code.
